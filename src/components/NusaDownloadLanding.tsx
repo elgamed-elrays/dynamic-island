@@ -40,21 +40,11 @@ const GLANCE_FEATURES: GlanceFeatureSpec[] = [
     id: 'music',
     title: 'Music from any player',
     description:
-      'Play, pause, skip, scrub, and control volume right from the notch without switching windows.',
+      'Play, pause, skip and change the volume right from the notch without switching windows.',
     bg: 'bg-[#FF2D55]',
     icon: <Music className="h-5 w-5 text-white" />,
     showcaseState: 'music',
     islandMode: 'music',
-  },
-  {
-    id: 'lyrics',
-    title: 'Synced lyrics',
-    description:
-      "Tap the lyrics button and the notch splits in two, with each line lighting up as it's sung. Click a line to jump there.",
-    bg: 'bg-[#FF375F]',
-    icon: <MessageSquareText className="h-5 w-5 text-white" />,
-    showcaseState: 'lyrics',
-    islandMode: 'lyrics',
   },
   {
     id: 'focus',
@@ -98,9 +88,9 @@ const GLANCE_FEATURES: GlanceFeatureSpec[] = [
   },
   {
     id: 'volume',
-    title: 'Volume, brightness and keys',
+    title: 'Volume and keys',
     description:
-      'Clean overlays for volume and brightness, plus a gentle nudge when Caps Lock or your input language changes.',
+      'A clean overlay for volume, plus a gentle nudge when Caps Lock or your input language changes.',
     bg: 'bg-[#32ADE6]',
     icon: <Volume2 className="h-5 w-5 text-white" />,
     showcaseState: 'closed',
@@ -108,9 +98,9 @@ const GLANCE_FEATURES: GlanceFeatureSpec[] = [
   },
   {
     id: 'battery',
-    title: 'Battery, Wi-Fi and headphones',
+    title: 'Battery and charging',
     description:
-      'A quick peek when you plug in the charger, check your battery level, or connect wireless earbuds.',
+      'A quick peek when you plug in the charger or check how much battery is left.',
     bg: 'bg-[#34C759]',
     icon: <BatteryCharging className="h-5 w-5 text-white" />,
     showcaseState: 'charging',
@@ -190,6 +180,10 @@ export const NusaDownloadLanding: React.FC<NusaDownloadLandingProps> = ({
   const [trayMascot, setTrayMascot] = useState(true);
   const [trayMinimal, setTrayMinimal] = useState(false);
 
+  // On a static host (Vercel) there is no server to build the package, so the prebuilt
+  // zip is served as a static asset and the buttons point straight at it.
+  const staticDownloadBase = (import.meta.env.VITE_STATIC_DOWNLOAD as string | undefined) || '';
+
   const getOriginQuery = () => {
     try {
       const o = window.location.origin;
@@ -203,6 +197,12 @@ export const NusaDownloadLanding: React.FC<NusaDownloadLandingProps> = ({
     e.preventDefault();
     if (downloadStatus === 'zip') return;
     setDownloadStatus('zip');
+    if (staticDownloadBase) {
+      window.location.href = `${staticDownloadBase}NusaSetup.zip`;
+      setDownloadStatus('zip-done');
+      window.setTimeout(() => setDownloadStatus('idle'), 3000);
+      return;
+    }
     const url = `/api/download-zip${getOriginQuery()}`;
     const ok = await triggerBlobDownload(url, 'NusaSetup.zip');
     if (ok) {
@@ -218,6 +218,12 @@ export const NusaDownloadLanding: React.FC<NusaDownloadLandingProps> = ({
     e.preventDefault();
     if (downloadStatus === 'cmd') return;
     setDownloadStatus('cmd');
+    if (staticDownloadBase) {
+      window.location.href = `${staticDownloadBase}Install-NUSA.cmd`;
+      setDownloadStatus('cmd-done');
+      window.setTimeout(() => setDownloadStatus('idle'), 3000);
+      return;
+    }
     const url = `/api/download-installer${getOriginQuery()}`;
     const ok = await triggerBlobDownload(url, 'Install-NUSA.cmd');
     if (ok) {
@@ -263,14 +269,14 @@ export const NusaDownloadLanding: React.FC<NusaDownloadLandingProps> = ({
         </h1>
 
         <p className="mt-4 max-w-xl text-[15px] leading-relaxed text-slate-400 sm:text-[17px]">
-          A living dynamic notch at the top of your screen for music, synced lyrics, prayer times,
+          A living dynamic notch at the top of your screen for music controls, prayer times,
           file shelf, focus sessions, and quiet system controls.
         </p>
 
         {/* Primary & 1-Click Direct Download Actions */}
         <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
           <a
-            href="/api/download-zip"
+            href={staticDownloadBase ? `${staticDownloadBase}NusaSetup.zip` : '/api/download-zip'}
             download="NusaSetup.zip"
             onClick={(e) => void handleDownloadZip(e)}
             data-testid="hero-download-zip-btn"
@@ -291,7 +297,7 @@ export const NusaDownloadLanding: React.FC<NusaDownloadLandingProps> = ({
           </a>
 
           <a
-            href="/api/download-installer"
+            href={staticDownloadBase ? `${staticDownloadBase}Install-NUSA.cmd` : '/api/download-installer'}
             download="Install-NUSA.cmd"
             onClick={(e) => void handleDownloadOneClick(e)}
             data-testid="hero-download-oneclick-btn"
@@ -307,7 +313,7 @@ export const NusaDownloadLanding: React.FC<NusaDownloadLandingProps> = ({
                 ? 'Downloading...'
                 : downloadStatus === 'cmd-done'
                   ? 'Saved Install-NUSA.cmd'
-                  : '1-Click Installer (No ZIP)'}
+                  : 'One-file installer (.cmd)'}
             </span>
           </a>
 
@@ -323,13 +329,18 @@ export const NusaDownloadLanding: React.FC<NusaDownloadLandingProps> = ({
           )}
         </div>
 
+        <p className="mt-2 text-center text-[11px] leading-relaxed text-slate-500">
+          The one-file installer needs internet and takes a minute or two the first time (it
+          downloads Electron). No Node.js or anything else has to be installed first.
+        </p>
+
         {/* Clean truthful metadata row */}
         <div className="mt-5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-xs text-slate-400">
           <span>Windows 11</span>
           <span aria-hidden="true">·</span>
           <span className="tabular-nums">Version 1.3.1</span>
           <span aria-hidden="true">·</span>
-          <span className="tabular-nums">~22 MB ZIP</span>
+          <span className="tabular-nums">~16 MB ZIP</span>
           <span aria-hidden="true">·</span>
           <span>Free</span>
           <span aria-hidden="true">·</span>

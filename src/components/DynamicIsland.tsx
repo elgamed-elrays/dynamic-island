@@ -1,6 +1,11 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { PerformancePanel } from './PerformancePanel';
+import { DownloadsPanel } from './DownloadsPanel';
+import type { DownloadItem } from '../utils/downloadWatcher';
+import type { PerformanceSnapshot } from '../utils/systemPerformance';
 import QRCode from 'qrcode';
 import {
+  Activity,
   ArrowLeftRight,
   BatteryCharging,
   Bell,
@@ -22,6 +27,7 @@ import {
   CloudSun,
   Code2,
   Copy,
+  Download,
   Droplets,
   FileText,
   FolderOpen,
@@ -144,6 +150,11 @@ import { MusicVolumeControl } from './MusicVolumeControl';
 
 interface DynamicIslandProps {
   mode: IslandMode;
+  performance?: PerformanceSnapshot | null;
+  downloads?: DownloadItem[] | null;
+  nowPlaying?: { available: boolean; title: string | null; artist: string | null; album: string | null; positionSec: number | null; durationSec: number | null; playing: boolean } | null;
+  lyrics?: { loaded: boolean; found: boolean; lines: Array<{ time: number; text: string }> } | null;
+  wifi?: { available: boolean; ssid: string | null; signalPct: number | null; connected: boolean } | null;
   expanded: boolean;
   config: IslandConfig;
   lang: Language;
@@ -217,7 +228,7 @@ interface DynamicIslandProps {
   onAddClipboard: (text: string) => void;
   onTogglePinClipboard: (id: string) => void;
   onDeleteClipboard: (id: string) => void;
-  onAddTodo: (title: string) => void;
+  onAddTodo: (title: string, dueAt?: number | null) => void;
   onToggleTodo: (id: string) => void;
   onDeleteTodo: (id: string) => void;
   onSetAncMode: (mode: AncMode) => void;
@@ -446,6 +457,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = (props) => {
   const [isHoverPeeking, setIsHoverPeeking] = useState(false);
   const [noteInput, setNoteInput] = useState('');
   const [todoInput, setTodoInput] = useState('');
+  const [todoTime, setTodoTime] = useState('');
   const [clipInput, setClipInput] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [imgError, setImgError] = useState<Record<string, boolean>>({});
@@ -630,13 +642,20 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = (props) => {
     ? 'bg-slate-900/5 border border-slate-900/10'
     : 'bg-white/[0.05] border border-white/10';
 
+  // Lyrics and position come from the real player when Windows reports one; the seeded
+  // track only drives the demo preview.
+  const liveLyrics = props.lyrics?.lines ?? [];
+  const lyricSource = liveLyrics.length > 0 ? liveLyrics : track.lyrics;
+  const livePosition = props.nowPlaying?.available
+    ? (props.nowPlaying.positionSec ?? trackProgress)
+    : trackProgress;
   const activeLyricIdx = getActiveLyricIndex(
-    track.lyrics,
-    trackProgress + (settings.lyricsLeadSec ?? 0),
+    lyricSource,
+    livePosition + (settings.lyricsLeadSec ?? 0),
   );
-  const currentLyric = track.lyrics[activeLyricIdx]?.text ?? '';
-  const currentLyricStart = track.lyrics[activeLyricIdx]?.time ?? 0;
-  const nextLyricStart = track.lyrics[activeLyricIdx + 1]?.time ?? track.duration;
+  const currentLyric = lyricSource[activeLyricIdx]?.text ?? '';
+  const currentLyricStart = lyricSource[activeLyricIdx]?.time ?? 0;
+  const nextLyricStart = lyricSource[activeLyricIdx + 1]?.time ?? track.duration;
   const lyricLineSpan = Math.max(1, nextLyricStart - currentLyricStart);
   const lyricLinePct = Math.min(
     100,
@@ -1061,9 +1080,17 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = (props) => {
     { id: 'headphones', label: 'Audio', icon: <Headphones className="h-3.5 w-3.5" /> },
     { id: 'charging', label: 'Power', icon: <BatteryCharging className="h-3.5 w-3.5" /> },
     { id: 'ask', label: 'Ask', icon: <Sparkles className="h-3.5 w-3.5" /> },
+    { id: 'performance', label: 'Perf', icon: <Activity className="h-3.5 w-3.5" /> },
+    { id: 'downloads', label: 'Files', icon: <Download className="h-3.5 w-3.5" /> },
   ];
 
-  const resolvedDockIds = resolveEffectiveDockPages(settings);
+  const resolvedDockIds = (() => {
+    const pages = resolveEffectiveDockPages(settings);
+    const extra: IslandMode[] = [];
+    if (props.downloads && props.downloads.length > 0 && !pages.includes('downloads')) extra.push('downloads');
+    if (props.performance && !pages.includes('performance')) extra.push('performance');
+    return extra.length > 0 ? ([...extra, ...pages] as IslandMode[]) : pages;
+  })();
   const visibleDockItems = resolvedDockIds
     .map((id) => dockItems.find((item) => item.id === id))
     .filter((item): item is NonNullable<typeof item> => Boolean(item));
@@ -1694,6 +1721,26 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = (props) => {
                     {formatDuration(timerSeconds)}
                   </span>
                 </button>
+              )}
+
+              {mode === 'downloads' && props.downloads && props.downloads.length > 0 && (
+                <DownloadsPanel
+                  items={props.downloads}
+                  expanded={expanded}
+                  lang={lang}
+                  accentColor={config.accentColor}
+                  onToggleExpand={props.onToggleExpand}
+                />
+              )}
+
+              {mode === 'performance' && props.performance && (
+                <PerformancePanel
+                  snapshot={props.performance}
+                  expanded={expanded}
+                  lang={lang}
+                  accentColor={config.accentColor}
+                  onToggleExpand={props.onToggleExpand}
+                />
               )}
 
               {mode === 'prayer' && (
@@ -2530,7 +2577,15 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = (props) => {
             {showDock && mode !== 'music' && (
               <div className="group/hdr relative mb-1.5 flex items-center justify-between gap-2">
                 <div key={`hdr-${mode}`} className="island-section-enter flex items-center gap-2 min-w-0">
-                  {mode === 'timer' ? (
+                  {mode === 'downloads' ? (
+                    <span className="text-sm font-bold tracking-tight text-white">
+                      {lang === 'ar' ? 'التحميلات' : 'Downloads'}
+                    </span>
+                  ) : mode === 'performance' ? (
+                    <span className="text-sm font-bold tracking-tight text-white">
+                      {lang === 'ar' ? 'أداء الجهاز' : 'Performance'}
+                    </span>
+                  ) : mode === 'timer' ? (
                     <span className="text-sm font-bold tracking-tight text-white">Pomodoro</span>
                   ) : mode === 'water' ? (
                     <span className="text-sm font-bold tracking-tight text-white">
@@ -3136,7 +3191,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = (props) => {
                           transform: `translateY(${(1 - Math.max(0, activeLyricIdx)) * 28}px)`,
                         }}
                       >
-                        {track.lyrics.map((line, idx) => {
+                        {lyricSource.map((line, idx) => {
                           const isCurrent = idx === activeLyricIdx;
                           const isNext = idx === activeLyricIdx + 1;
                           const isPrev = idx === activeLyricIdx - 1;
@@ -3372,6 +3427,35 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = (props) => {
               )}
 
               {/* 4. POMODORO FOCUS TIMER (Full Focus / Short break / Long break round states) */}
+              {mode === 'downloads' && props.downloads && props.downloads.length > 0 && (
+                <div className="flex flex-col gap-2 pb-1">
+                  <DownloadsPanel
+                    items={props.downloads}
+                    expanded
+                    lang={lang}
+                    accentColor={config.accentColor}
+                    onToggleExpand={() => {}}
+                  />
+                </div>
+              )}
+
+              {mode === 'performance' && props.performance && (
+                <div className="flex flex-col gap-2 pb-1">
+                  <PerformancePanel
+                    snapshot={props.performance}
+                    expanded
+                    lang={lang}
+                    accentColor={config.accentColor}
+                    onToggleExpand={() => {}}
+                  />
+                  <p className="text-[10px] leading-tight text-white/40">
+                    {lang === 'ar'
+                      ? 'بيانات حية من الجهاز أثناء تشغيل اللعبة'
+                      : 'Live device readings while a game is running'}
+                  </p>
+                </div>
+              )}
+
               {mode === 'timer' && (() => {
                 const phaseMeta = getPomodoroPhaseMeta(pomoPhase, {
                   focusMin: settings.pomodoroFocusMin,
@@ -4797,8 +4881,17 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = (props) => {
                           onSubmit={(e) => {
                             e.preventDefault();
                             if (!todoInput.trim()) return;
-                            props.onAddTodo(todoInput.trim());
+                            let dueAt: number | null = null;
+                            if (todoTime) {
+                              const [hours, minutes] = todoTime.split(':').map(Number);
+                              const when = new Date();
+                              when.setHours(hours, minutes, 0, 0);
+                              if (when.getTime() <= Date.now()) when.setDate(when.getDate() + 1);
+                              dueAt = when.getTime();
+                            }
+                            props.onAddTodo(todoInput.trim(), dueAt);
                             setTodoInput('');
+                            setTodoTime('');
                             setAddingTodo(false);
                           }}
                           className="space-y-1.5"
@@ -4812,7 +4905,18 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = (props) => {
                             autoFocus
                             className="w-full rounded-lg border border-white/15 bg-black/30 px-2.5 py-1 text-xs text-white placeholder:text-white/40 focus:border-emerald-400 focus:outline-none"
                           />
-                          <div className="flex justify-end gap-1.5">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <label className="flex items-center gap-1 text-[10px] text-white/55">
+                              <Clock className="h-2.5 w-2.5" />
+                              <input
+                                type="time"
+                                value={todoTime}
+                                onChange={(e) => setTodoTime(e.target.value)}
+                                aria-label={lang === 'ar' ? 'وقت التذكير' : 'Remind at'}
+                                className="rounded border border-white/15 bg-black/30 px-1 py-0.5 text-[10px] text-white focus:border-emerald-400 focus:outline-none"
+                              />
+                            </label>
+                            <div className="flex justify-end gap-1.5">
                             <button
                               type="button"
                               onClick={() => setAddingTodo(false)}
@@ -4826,6 +4930,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = (props) => {
                             >
                               {t.todoAdd}
                             </button>
+                            </div>
                           </div>
                         </form>
                       ) : todos.length === 0 ? (

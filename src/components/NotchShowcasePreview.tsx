@@ -69,13 +69,7 @@ export const SHOWCASE_STATES: ShowcaseStateMeta[] = [
   {
     id: 'music',
     label: 'Music',
-    caption: 'Play, pause, skip, and scrub tracks directly from the notch.',
-    row: 1,
-  },
-  {
-    id: 'lyrics',
-    label: 'Lyrics',
-    caption: 'Tap the lyrics button and the notch splits in two, with each line lighting up as it is sung.',
+    caption: 'Play, pause, skip and change the volume from the notch.',
     row: 1,
   },
   {
