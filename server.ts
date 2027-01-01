@@ -9,6 +9,11 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { buildZipArchive } from './src/utils/zipBuilder';
+import { readPerformanceSnapshot } from './src/utils/systemPerformance';
+import { DownloadWatcher, downloadFolders } from './src/utils/downloadWatcher';
+import { readClipboard } from './src/utils/clipboardWatcher';
+import { fetchLyrics } from './src/utils/lyrics';
+import { readBrightness, readNowPlaying, readWifi, setBrightness } from './src/utils/systemSources';
 import {
   generateBuildExeBat,
   generateElectronInstallBat,
@@ -1347,6 +1352,118 @@ async function startServer() {
       console.error('Failed to package NusaSetup.zip:', err);
       res.status(500).json({ error: 'Unable to package NusaSetup.zip' });
     }
+  });
+
+  // Live device performance for the notch. Cached so a 1s client poll costs one sample,
+  // and cheap when no game is running: the process list is the only spawn involved.
+  let performanceCache: { at: number; snapshot: Awaited<ReturnType<typeof readPerformanceSnapshot>> } | null = null;
+  const PERFORMANCE_TTL_MS = 1500;
+
+  app.get('/api/system/performance', rateLimit('performance', 60_000, 240), async (req, res) => {
+    try {
+      const now = Date.now();
+      if (!performanceCache || now - performanceCache.at >= PERFORMANCE_TTL_MS) {
+        performanceCache = { at: now, snapshot: await readPerformanceSnapshot() };
+      }
+      const snapshot = performanceCache.snapshot;
+      if (req.query.probe === '1') {
+        res.json({ supported: snapshot.supported, game: snapshot.game, at: snapshot.at });
+        return;
+      }
+      res.json(snapshot);
+    } catch (err) {
+      console.error('Performance snapshot failed:', err);
+      res.status(500).json({ supported: false, game: null, error: 'performance unavailable' });
+    }
+  });
+
+  // Downloads: the app's own Downloads folder, watched without hooks. A browser partial
+  // file has no total size we can read, so the percentage is only reported when the app
+  // itself started the download and told us the size.
+  const downloadWatcher = new DownloadWatcher({
+    folders: downloadFolders(process.env.NUSA_DOWNLOAD_DIR),
+  });
+
+  app.get('/api/downloads', rateLimit('downloads', 60_000, 300), (_req, res) => {
+    try {
+      res.json({ items: downloadWatcher.scan() });
+    } catch (err) {
+      console.error('Download scan failed:', err);
+      res.json({ items: [] });
+    }
+  });
+
+  app.post('/api/downloads/track', rateLimit('downloads-track', 60_000, 120), (req, res) => {
+    const name = String(req.body?.name ?? '').slice(0, 160).trim();
+    const total = Number(req.body?.totalBytes);
+    if (name) {
+      downloadWatcher.trackTotal(name, Number.isFinite(total) && total > 0 ? total : null);
+    }
+    res.json({ ok: true });
+  });
+
+  // The desktop shell asks for the clipboard text; the client keeps the history so the
+  // server holds no state. Reading is one short-lived command, only while a window is open.
+  app.get('/api/clipboard', rateLimit('clipboard', 60_000, 600), async (_req, res) => {
+    try {
+      const reading = await readClipboard();
+      res.json(reading);
+    } catch (err) {
+      console.error('Clipboard read failed:', err);
+      res.json({ supported: false, text: '' });
+    }
+  });
+
+  // What Windows is actually playing, so the music panel can show it instead of a placeholder.
+  let nowPlayingCache: { at: number; value: Awaited<ReturnType<typeof readNowPlaying>> } | null = null;
+  app.get('/api/system/now-playing', rateLimit('now-playing', 60_000, 300), async (_req, res) => {
+    const now = Date.now();
+    if (!nowPlayingCache || now - nowPlayingCache.at > 1200) {
+      nowPlayingCache = { at: now, value: await readNowPlaying() };
+    }
+    res.json(nowPlayingCache.value);
+  });
+
+  // Timed lyrics for whatever is playing (lrclib.net, free and keyless).
+  app.get('/api/lyrics', rateLimit('lyrics', 60_000, 60), async (req, res) => {
+    const title = String(req.query.title ?? '').slice(0, 160).trim();
+    const artist = String(req.query.artist ?? '').slice(0, 120).trim() || null;
+    const album = String(req.query.album ?? '').slice(0, 120).trim() || null;
+    const durationSec = Number(req.query.duration);
+    try {
+      const result = await fetchLyrics({
+        title,
+        artist,
+        album,
+        durationSec: Number.isFinite(durationSec) ? durationSec : null,
+      });
+      res.json(result);
+    } catch (err) {
+      console.error('Lyrics lookup failed:', err);
+      res.json({ found: false, source: 'none', synced: false, lines: [] });
+    }
+  });
+
+  // Real Wi-Fi and screen brightness. Both are Windows calls; elsewhere they report
+  // unavailable and the UI says so instead of drawing a number.
+  let wifiCache: { at: number; value: Awaited<ReturnType<typeof readWifi>> } | null = null;
+  app.get('/api/system/wifi', rateLimit('wifi', 60_000, 120), async (_req, res) => {
+    const now = Date.now();
+    if (!wifiCache || now - wifiCache.at > 5000) wifiCache = { at: now, value: await readWifi() };
+    res.json(wifiCache.value);
+  });
+
+  app.get('/api/system/brightness', rateLimit('brightness', 60_000, 120), async (_req, res) => {
+    res.json(await readBrightness());
+  });
+
+  app.post('/api/system/brightness', rateLimit('brightness-set', 60_000, 120), async (req, res) => {
+    const percent = Number(req.body?.percent);
+    if (!Number.isFinite(percent)) {
+      res.status(400).json({ available: false, percent: null, error: 'percent is required' });
+      return;
+    }
+    res.json(await setBrightness(percent));
   });
 
   app.get('/api/health', (_req, res) => {
