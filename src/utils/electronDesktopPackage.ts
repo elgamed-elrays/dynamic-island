@@ -8,10 +8,10 @@
  * - Clean Uninstall-NUSA.bat
  */
 
-export function generateElectronPackageJson(): string {
+export function generateElectronPackageJson(version = '1.3.1'): string {
   const pkg = {
     name: 'nusa-desktop',
-    version: '1.3.1',
+    version,
     description: 'NUSA Dynamic Notch for Windows 11 - Made by YAMEN ELRAYS STUDIO',
     main: 'electron-main.cjs',
     scripts: {
@@ -685,7 +685,7 @@ export function generateElectronInstallBat(): string {
   ].join('\r\n');
 }
 
-export function generateBuildExeBat(): string {
+export function generateBuildExeBat(version = '1.3.1'): string {
   return [
     '@echo off',
     'setlocal EnableExtensions',
@@ -709,7 +709,7 @@ export function generateBuildExeBat(): string {
     '  echo  Installing Electron first...',
     '  call npm install --no-audit --no-fund',
     ')',
-    'echo  Packaging standalone NUSA-Portable-1.3.1.exe (takes ~1-2 minutes)...',
+    `echo  Packaging standalone NUSA-Portable-${version}.exe (takes ~1-2 minutes)...`,
     'call npx --yes electron-builder --win portable --x64',
     'if errorlevel 1 (',
     '  popd',
