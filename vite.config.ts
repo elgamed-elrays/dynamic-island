@@ -52,6 +52,9 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          // public/assets/aistudio holds design reference screenshots (8MB+). They are
+          // not part of the app and must never land in every visitor's precache.
+          globIgnores: ['**/aistudio/**'],
           navigateFallbackDenylist: [/^\/api\//],
         },
         devOptions: {
