@@ -19,10 +19,60 @@ import {
   generateUninstallBat,
 } from './src/utils/electronDesktopPackage';
 
-dotenv.config();
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+dotenv.config();
+
+// Single source for the version: the README we ship and the app must never drift apart.
+const APP_VERSION = (() => {
+  try {
+    return String(JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '1.3.1');
+  } catch {
+    return '1.3.1';
+  }
+})();
+
+// ffmpeg is optional: without it the Adhan simply plays untrimmed instead of failing.
+const HAS_FFMPEG = (() => {
+  try {
+    execSync('ffmpeg -version', { stdio: 'ignore', timeout: 4000 });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+// Small in-memory per-IP limiter. This server is public and several routes spend real
+// money (Gemini, Edge TTS), so every one of them gets a budget.
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+function rateLimit(name: string, windowMs: number, max: number) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const ip = forwarded || req.socket.remoteAddress || 'unknown';
+    const key = `${name}:${ip}`;
+    const now = Date.now();
+    const bucket = rateBuckets.get(key);
+    if (!bucket || now > bucket.resetAt) {
+      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (bucket.count >= max) {
+      res.setHeader('Retry-After', String(Math.ceil((bucket.resetAt - now) / 1000)));
+      res.status(429).json({ error: 'Too many requests. Try again in a moment.' });
+      return;
+    }
+    bucket.count += 1;
+    next();
+  };
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, bucket] of rateBuckets) {
+    if (now > bucket.resetAt) rateBuckets.delete(key);
+  }
+}, 5 * 60 * 1000).unref();
 
 interface TransferRecord {
   code: string;
@@ -37,6 +87,7 @@ interface TransferRecord {
 }
 
 const transferStore = new Map<string, TransferRecord>();
+const MAX_TRANSFER_SESSIONS = 200;
 
 // Clean up expired transfers every 10 minutes
 setInterval(() => {
@@ -102,10 +153,19 @@ async function startServer() {
   // PORT is injectable so the desktop package can run the real server on a free port.
   const PORT = Number(process.env.PORT || 3000);
 
-  app.use(express.json({ limit: '12mb' }));
+  // Small bodies everywhere. The transfer routes take files, so they carry their own parser.
+  app.use(express.json({ limit: '1mb' }));
 
   // Create a QR transfer session (either PC -> Phone file share, or Phone -> PC dropbox)
-  app.post('/api/transfer/create', (req, res) => {
+  app.post(
+    '/api/transfer/create',
+    rateLimit('transfer-create', 60_000, 10),
+    express.json({ limit: '12mb' }),
+    (req, res) => {
+      if (transferStore.size >= MAX_TRANSFER_SESSIONS) {
+        res.status(429).json({ error: 'Too many open transfer sessions. Try again shortly.' });
+        return;
+      }
     const {
       direction = 'pc-to-phone',
       fileName = 'Shared-File.txt',
@@ -130,7 +190,8 @@ async function startServer() {
 
     transferStore.set(code, record);
     res.json({ code, record });
-  });
+    },
+  );
 
   // Poll or inspect a transfer session
   app.get('/api/transfer/:code', (req, res) => {
@@ -144,7 +205,7 @@ async function startServer() {
   });
 
   // Phone uploads a file into an existing Phone -> PC transfer session
-  app.post('/api/transfer/:code/upload', (req, res) => {
+  app.post('/api/transfer/:code/upload', rateLimit('transfer-upload', 60_000, 20), express.json({ limit: '12mb' }), (req, res) => {
     const code = String(req.params.code || '').toUpperCase();
     const existing = transferStore.get(code);
     if (!existing) {
@@ -188,7 +249,7 @@ async function startServer() {
     res.send(record.textContent ?? `WinIsland shared file: ${record.fileName}`);
   });
 
-  app.get('/api/prayer-times', async (req, res) => {
+  app.get('/api/prayer-times', rateLimit('prayer-times', 60_000, 90), async (req, res) => {
     const city = String(req.query.city || 'Cairo').trim();
     const governorate = String(req.query.governorate || '').trim();
     const country = String(req.query.country || 'Egypt').trim();
@@ -418,7 +479,7 @@ async function startServer() {
     res.send(buf);
   }
 
-  app.get('/api/adhan-audio', async (req, res) => {
+  app.get('/api/adhan-audio', rateLimit('adhan-audio', 60_000, 60), async (req, res) => {
     const rawVoice = String(req.query.voice || 'mishary').trim().toLowerCase();
     const voiceKey = rawVoice in ADHAN_AUDIO_URLS ? rawVoice : 'mishary';
 
@@ -658,7 +719,7 @@ async function startServer() {
     return synthesizeEdgeNeuralIntro(phrase, lang, kind);
   }
 
-  app.get('/api/adhan-intro', async (req, res) => {
+  app.get('/api/adhan-intro', rateLimit('adhan-intro', 60_000, 20), async (req, res) => {
     const rawPrayer = String(req.query.prayer || 'asr').trim().toLowerCase();
     const rawLang: 'ar' | 'en' =
       String(req.query.lang || 'ar').trim().toLowerCase() === 'en' ? 'en' : 'ar';
@@ -720,7 +781,7 @@ async function startServer() {
     source: 'offline-fallback',
   };
 
-  app.get('/api/exchange-rates', async (_req, res) => {
+  app.get('/api/exchange-rates', rateLimit('exchange-rates', 60_000, 60), async (_req, res) => {
     const twelveHoursMs = 12 * 60 * 60 * 1000;
     if (exchangeCache.fetchedAt > 0 && Date.now() - exchangeCache.fetchedAt < twelveHoursMs) {
       res.json({
@@ -778,7 +839,7 @@ async function startServer() {
     { fetchedAt: number; tempC: number; symbolCode: string; condition: string }
   >();
 
-  app.get('/api/weather', async (req, res) => {
+  app.get('/api/weather', rateLimit('weather', 60_000, 60), async (req, res) => {
     const rawLat = Number(req.query.lat ?? 30.0444);
     const rawLng = Number(req.query.lng ?? 31.2357);
     const lat = Number.isFinite(rawLat) ? Math.max(-85, Math.min(85, rawLat)) : 30.0444;
@@ -805,7 +866,7 @@ async function startServer() {
       const url = `https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=${lat.toFixed(2)}&lon=${lng.toFixed(2)}`;
       const response = await fetch(url, {
         headers: {
-          'User-Agent': 'WinIslandStudio/1.3.1 (https://winisland.app)',
+          'User-Agent': `WinIslandStudio/${APP_VERSION} (https://winisland.app)`,
           Accept: 'application/json',
         },
         signal: controller.signal,
@@ -859,7 +920,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/ask', async (req, res) => {
+  app.post('/api/ask', rateLimit('ask', 60_000, 20), async (req, res) => {
     const prompt = String(req.body?.prompt ?? '').trim().slice(0, 1200);
     const lang = req.body?.lang === 'ar' ? 'ar' : 'en';
 
@@ -867,10 +928,17 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
 
+    // A closed tab must stop the upstream generation, not just ignore its output.
+    let clientGone = false;
+    req.on('close', () => {
+      clientGone = true;
+    });
     const sendChunk = (chunk: string) => {
+      if (clientGone) return;
       res.write(`data: ${JSON.stringify({ chunk })}\n\n`);
     };
     const sendDone = () => {
+      if (clientGone) return;
       res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
       res.end();
     };
@@ -926,6 +994,7 @@ async function startServer() {
 
       let emitted = false;
       for await (const chunk of stream) {
+        if (clientGone) break;
         const text = chunk.text;
         if (text) {
           if (!emitted) clearTimeout(slowTimer);
@@ -976,7 +1045,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/translate', async (req, res) => {
+  app.post('/api/translate', rateLimit('translate', 60_000, 30), async (req, res) => {
     const text = String(req.body?.text ?? '').trim().slice(0, 1000);
     const targetLang = String(req.body?.targetLang || 'English').trim();
     const sourceLang = String(req.body?.sourceLang || 'Auto').trim();
@@ -1088,7 +1157,7 @@ async function startServer() {
     res.json(offlineLookup());
   });
 
-  app.post('/api/ical-events', async (req, res) => {
+  app.post('/api/ical-events', rateLimit('ical-events', 60_000, 20), async (req, res) => {
     const rawUrl = String(req.body?.url ?? '').trim();
     if (!rawUrl) {
       res.status(400).json({ error: 'Calendar iCal URL is required' });
@@ -1179,9 +1248,9 @@ async function startServer() {
 
     const bundle: Array<{ name: string; data: Buffer | string }> = [
       { name: '1-INSTALL-AND-RUN-NUSA.bat', data: generateElectronInstallBat() },
-      { name: '2-BUILD-STANDALONE-EXE.bat', data: generateBuildExeBat() },
+      { name: '2-BUILD-STANDALONE-EXE.bat', data: generateBuildExeBat(APP_VERSION) },
       { name: 'Uninstall-NUSA.bat', data: generateUninstallBat() },
-      { name: 'package.json', data: generateElectronPackageJson() },
+      { name: 'package.json', data: generateElectronPackageJson(APP_VERSION) },
       { name: 'electron-main.cjs', data: generateElectronMainCjs() },
       { name: 'preload.cjs', data: generateElectronPreloadCjs() },
     ];
@@ -1229,12 +1298,44 @@ async function startServer() {
     return bundle;
   }
 
-  app.get('/api/download-installer', (_req, res) => {
+  // Building the package runs a vite build, so it must never happen inside a request.
+  // Build once, keep it for a while, and warm it in the background after boot.
+  let desktopPackageCache: { builtAt: number; zip: Buffer; installer: Buffer } | null = null;
+  const DESKTOP_PACKAGE_TTL_MS = 10 * 60 * 1000;
+
+  function getDesktopPackage(): { builtAt: number; zip: Buffer; installer: Buffer } {
+    if (desktopPackageCache && Date.now() - desktopPackageCache.builtAt < DESKTOP_PACKAGE_TTL_MS) {
+      return desktopPackageCache;
+    }
+    const coreBundle = collectElectronDesktopBundle();
+    const innerZip = buildZipArchive(coreBundle);
+    const installer = Buffer.from(generateElectronSelfExtractingCmd(innerZip), 'utf8');
+    const readme = [
+      `NUSA for Windows 10/11 - Version ${APP_VERSION} (Real Electron Desktop Edition)`,
+      'Made by YAMEN ELRAYS STUDIO',
+      '======================================================================',
+      '',
+      'GUARANTEED INSTALLATION (3 STEPS):',
+      '1. Right-click NusaSetup.zip and choose "Extract All...".',
+      '2. Double-click "1-INSTALL-AND-RUN-NUSA.bat".',
+      '   - Checks Node.js (and installs Node.js LTS via winget or opens nodejs.org if missing).',
+      '   - Installs the official Electron desktop engine once (~30-60s).',
+      '   - Creates a Desktop shortcut (NUSA) with the official icon and launches',
+      '     the true frameless, transparent, click-through Dynamic Notch at the top of your screen!',
+      '3. (Optional) Double-click "2-BUILD-STANDALONE-EXE.bat" anytime to compile a',
+      `   standalone portable NUSA-Portable-${APP_VERSION}.exe.`,
+      '',
+      'UNINSTALL:',
+      '- Double-click "Uninstall-NUSA.bat" anytime to remove NUSA completely.',
+    ].join('\r\n');
+    const zip = buildZipArchive([...coreBundle, { name: 'README.txt', data: readme }]);
+    desktopPackageCache = { builtAt: Date.now(), zip, installer };
+    return desktopPackageCache;
+  }
+
+  app.get('/api/download-installer', rateLimit('download', 60_000, 10), (_req, res) => {
     try {
-      const coreBundle = collectElectronDesktopBundle();
-      const innerZip = buildZipArchive(coreBundle);
-      const cmdContent = generateElectronSelfExtractingCmd(innerZip);
-      const buf = Buffer.from(cmdContent, 'utf8');
+      const buf = getDesktopPackage().installer;
       res.status(200);
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader('Content-Disposition', 'attachment; filename="Install-NUSA.cmd"');
@@ -1247,35 +1348,9 @@ async function startServer() {
     }
   });
 
-  app.get('/api/download-zip', (_req, res) => {
+  app.get('/api/download-zip', rateLimit('download', 60_000, 10), (_req, res) => {
     try {
-      const coreBundle = collectElectronDesktopBundle();
-      const entries: Array<{ name: string; data: Buffer | string }> = [
-        ...coreBundle,
-        {
-          name: 'README.txt',
-          data: [
-            'NUSA for Windows 10/11 - Version 1.3.1 (Real Electron Desktop Edition)',
-            'Made by YAMEN ELRAYS STUDIO',
-            '======================================================================',
-            '',
-            'GUARANTEED INSTALLATION (3 STEPS):',
-            '1. Right-click NusaSetup.zip and choose "Extract All...".',
-            '2. Double-click "1-INSTALL-AND-RUN-NUSA.bat".',
-            '   - Checks Node.js (and installs Node.js LTS via winget or opens nodejs.org if missing).',
-            '   - Installs the official Electron desktop engine once (~30-60s).',
-            '   - Creates a Desktop shortcut (NUSA) with the official icon and launches',
-            '     the true frameless, transparent, click-through Dynamic Notch at the top of your screen!',
-            '3. (Optional) Double-click "2-BUILD-STANDALONE-EXE.bat" anytime to compile a',
-            '   standalone portable NUSA-Portable-1.3.1.exe.',
-            '',
-            'UNINSTALL:',
-            '- Double-click "Uninstall-NUSA.bat" anytime to remove NUSA completely.',
-          ].join('\r\n'),
-        },
-      ];
-
-      const zipBuffer = buildZipArchive(entries);
+      const zipBuffer = getDesktopPackage().zip;
       res.status(200);
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', 'attachment; filename="NusaSetup.zip"');
@@ -1283,13 +1358,18 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-store');
       res.send(zipBuffer);
     } catch (err) {
-      console.error('Failed to build NusaSetup.zip:', err);
+      console.error('Failed to package NusaSetup.zip:', err);
       res.status(500).json({ error: 'Unable to package NusaSetup.zip' });
     }
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      version: APP_VERSION,
+      ffmpeg: HAS_FFMPEG,
+      adhanTrim: HAS_FFMPEG,
+    });
   });
 
   if (process.env.NODE_ENV !== 'production') {
@@ -1388,6 +1468,18 @@ export class ErrorOverlay extends HTMLElement {}
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`WinIsland Studio server running on http://localhost:${PORT}`);
+    if (!HAS_FFMPEG) {
+      console.warn('ffmpeg not found: Adhan audio plays untrimmed (no crash, slightly late start).');
+    }
+    // Warm the download package so the first visitor does not pay for the vite build.
+    setTimeout(() => {
+      try {
+        getDesktopPackage();
+        console.log('Desktop package warmed and cached.');
+      } catch (err) {
+        console.error('Desktop package warm-up failed:', err);
+      }
+    }, 2000);
   });
 }
 
