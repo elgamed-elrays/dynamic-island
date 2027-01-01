@@ -33,16 +33,6 @@ const APP_VERSION = (() => {
   }
 })();
 
-// ffmpeg is optional: without it the Adhan simply plays untrimmed instead of failing.
-const HAS_FFMPEG = (() => {
-  try {
-    execSync('ffmpeg -version', { stdio: 'ignore', timeout: 4000 });
-    return true;
-  } catch {
-    return false;
-  }
-})();
-
 // Small in-memory per-IP limiter. This server is public and several routes spend real
 // money (Gemini, Edge TTS), so every one of them gets a budget.
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -344,17 +334,6 @@ async function startServer() {
     madinah: 'https://www.islamcan.com/audio/adhan/azan2.mp3',
     egypt: 'https://www.islamcan.com/audio/adhan/azan15.mp3',
   };
-  // Measured leading dead-silence durations in upstream MP3 files so Adhan starts immediately
-  const ADHAN_TRIM_START_SEC: Record<string, number> = {
-    mishary: 0.95,
-    nafees: 8.75,
-    zahrani: 0,
-    mustafa: 0.4,
-    alafasy_dubai: 0.4,
-    makkah: 0.25,
-    madinah: 0.25,
-    egypt: 0.25,
-  };
   const adhanAudioCache = new Map<string, Buffer>();
   const adhanAudioInFlight = new Map<string, Promise<Buffer | null>>();
 
@@ -398,7 +377,33 @@ async function startServer() {
     });
   }
 
+  // The Adhan recordings ship pre-trimmed in public/audio/adhan, so no ffmpeg and no
+  // network call is needed at runtime. The upstream fetch stays as a last resort.
+  const ADHAN_BUNDLED_DIRS = [
+    path.join(__dirname, 'public', 'audio', 'adhan'),
+    path.join(__dirname, 'dist', 'audio', 'adhan'),
+    path.join(__dirname, 'app', 'audio', 'adhan'),
+  ];
+
+  function readBundledAdhan(voice: string): Buffer | null {
+    const fileName = `${voice}.mp3`;
+    for (const dir of ADHAN_BUNDLED_DIRS) {
+      try {
+        const full = path.join(dir, fileName);
+        if (fs.existsSync(full)) {
+          const buf = fs.readFileSync(full);
+          if (buf.length > 4096) return buf;
+        }
+      } catch {
+        // try the next location
+      }
+    }
+    return null;
+  }
+
   async function loadTrimmedAdhanAudio(voice: string): Promise<Buffer | null> {
+    const bundled = readBundledAdhan(voice);
+    if (bundled) return bundled;
     const targetUrl = ADHAN_AUDIO_URLS[voice] || ADHAN_AUDIO_URLS.mishary;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 12000);
@@ -410,25 +415,6 @@ async function startServer() {
       if (!upstream.ok) return null;
       const rawBuf = Buffer.from(await upstream.arrayBuffer());
       if (rawBuf.length < 4096) return null;
-      const trimSec = ADHAN_TRIM_START_SEC[voice] ?? 0;
-      if (trimSec > 0) {
-        const trimmed = await runFfmpegBuffer(rawBuf, [
-          '-f',
-          'mp3',
-          '-i',
-          'pipe:0',
-          '-ss',
-          String(trimSec),
-          '-c',
-          'copy',
-          '-f',
-          'mp3',
-          'pipe:1',
-        ]);
-        if (trimmed && trimmed.length > 4096) {
-          return trimmed;
-        }
-      }
       return rawBuf;
     } catch {
       return null;
@@ -1367,8 +1353,7 @@ async function startServer() {
     res.json({
       ok: true,
       version: APP_VERSION,
-      ffmpeg: HAS_FFMPEG,
-      adhanTrim: HAS_FFMPEG,
+      adhanAudio: 'bundled',
     });
   });
 
@@ -1468,9 +1453,6 @@ export class ErrorOverlay extends HTMLElement {}
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`WinIsland Studio server running on http://localhost:${PORT}`);
-    if (!HAS_FFMPEG) {
-      console.warn('ffmpeg not found: Adhan audio plays untrimmed (no crash, slightly late start).');
-    }
     // Warm the download package so the first visitor does not pay for the vite build.
     setTimeout(() => {
       try {
