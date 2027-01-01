@@ -1,0 +1,1365 @@
+import express from 'express';
+import http from 'http';
+import { Readable } from 'stream';
+import { createServer as createViteServer } from 'vite';
+import dotenv from 'dotenv';
+import fs from 'fs';
+import path from 'path';
+import { execSync } from 'node:child_process';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, Type } from '@google/genai';
+import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
+import { buildZipArchive } from './src/utils/zipBuilder';
+import {
+  generateBuildExeBat,
+  generateElectronInstallBat,
+  generateElectronMainCjs,
+  generateElectronPackageJson,
+  generateElectronPreloadCjs,
+  generateElectronSelfExtractingCmd,
+  generateUninstallBat,
+} from './src/utils/electronDesktopPackage';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+interface TransferRecord {
+  code: string;
+  direction: 'pc-to-phone' | 'phone-to-pc';
+  fileName: string;
+  sizeLabel: string;
+  mimeType: string;
+  contentBase64?: string;
+  textContent?: string;
+  createdAt: number;
+  receivedFromPhone: boolean;
+}
+
+const transferStore = new Map<string, TransferRecord>();
+
+// Clean up expired transfers every 10 minutes
+setInterval(() => {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [key, val] of transferStore.entries()) {
+    if (val.createdAt < cutoff) {
+      transferStore.delete(key);
+    }
+  }
+}, 10 * 60 * 1000);
+
+function makeCode(): string {
+  return Math.random().toString(36).substring(2, 8).toUpperCase();
+}
+
+interface CachedPrayerPayload {
+  fetchedAt: number;
+  timings: Array<{ id: string; nameAr: string; nameEn: string; time: string }>;
+  methodId: number;
+  resolvedBy: string;
+}
+
+const prayerCache = new Map<string, CachedPrayerPayload>();
+
+function resolveAladhanMethodId(methodName: string): number {
+  const normalized = methodName.toLowerCase();
+  if (normalized.includes('qura')) return 4;
+  if (normalized.includes('isna')) return 2;
+  if (normalized.includes('karachi')) return 1;
+  if (normalized.includes('mwl') || normalized.includes('muslim world')) return 3;
+  return 5; // Egyptian General Authority of Survey
+}
+
+function normalizeAladhanTime(raw: unknown): string {
+  const str = String(raw ?? '').trim();
+  const match = str.match(/(\d{1,2}:\d{2})/);
+  if (!match) return '00:00';
+  const [hh, mm] = match[1].split(':');
+  return `${hh.padStart(2, '0')}:${mm}`;
+}
+
+async function queryAladhan(url: string): Promise<Record<string, string> | null> {
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const response = await fetch(url, { signal: controller.signal });
+    clearTimeout(timeout);
+    if (!response.ok) return null;
+    const json = (await response.json()) as {
+      code?: number;
+      data?: { timings?: Record<string, string> };
+    };
+    if (json?.code !== 200 || !json?.data?.timings) return null;
+    return json.data.timings;
+  } catch {
+    return null;
+  }
+}
+
+async function startServer() {
+  const app = express();
+  const httpServer = http.createServer(app);
+  const PORT = 3000;
+
+  app.use(express.json({ limit: '12mb' }));
+
+  // Create a QR transfer session (either PC -> Phone file share, or Phone -> PC dropbox)
+  app.post('/api/transfer/create', (req, res) => {
+    const {
+      direction = 'pc-to-phone',
+      fileName = 'Shared-File.txt',
+      sizeLabel = '1 KB',
+      mimeType = 'text/plain',
+      contentBase64,
+      textContent,
+    } = req.body ?? {};
+
+    const code = makeCode();
+    const record: TransferRecord = {
+      code,
+      direction: direction === 'phone-to-pc' ? 'phone-to-pc' : 'pc-to-phone',
+      fileName: String(fileName).slice(0, 140),
+      sizeLabel: String(sizeLabel).slice(0, 32),
+      mimeType: String(mimeType).slice(0, 80),
+      contentBase64: typeof contentBase64 === 'string' ? contentBase64 : undefined,
+      textContent: typeof textContent === 'string' ? textContent : undefined,
+      createdAt: Date.now(),
+      receivedFromPhone: false,
+    };
+
+    transferStore.set(code, record);
+    res.json({ code, record });
+  });
+
+  // Poll or inspect a transfer session
+  app.get('/api/transfer/:code', (req, res) => {
+    const code = String(req.params.code || '').toUpperCase();
+    const record = transferStore.get(code);
+    if (!record) {
+      res.status(404).json({ error: 'Transfer session not found or expired' });
+      return;
+    }
+    res.json({ record });
+  });
+
+  // Phone uploads a file into an existing Phone -> PC transfer session
+  app.post('/api/transfer/:code/upload', (req, res) => {
+    const code = String(req.params.code || '').toUpperCase();
+    const existing = transferStore.get(code);
+    if (!existing) {
+      res.status(404).json({ error: 'Transfer session not found or expired' });
+      return;
+    }
+
+    const { fileName, sizeLabel, mimeType, contentBase64, textContent } = req.body ?? {};
+    existing.fileName = String(fileName || 'Phone-Upload.txt').slice(0, 140);
+    existing.sizeLabel = String(sizeLabel || '2 KB').slice(0, 32);
+    existing.mimeType = String(mimeType || 'application/octet-stream').slice(0, 80);
+    existing.contentBase64 = typeof contentBase64 === 'string' ? contentBase64 : undefined;
+    existing.textContent = typeof textContent === 'string' ? textContent : undefined;
+    existing.receivedFromPhone = true;
+    transferStore.set(code, existing);
+
+    res.json({ ok: true, record: existing });
+  });
+
+  // Direct download endpoint for mobile QR scans
+  app.get('/api/transfer/:code/download', (req, res) => {
+    const code = String(req.params.code || '').toUpperCase();
+    const record = transferStore.get(code);
+    if (!record) {
+      res.status(404).send('Transfer expired or not found.');
+      return;
+    }
+
+    const safeName = record.fileName.replace(/["\r\n]/g, '_');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('Content-Type', record.mimeType || 'application/octet-stream');
+
+    if (record.contentBase64) {
+      const stripped = record.contentBase64.includes(',')
+        ? record.contentBase64.split(',')[1]
+        : record.contentBase64;
+      res.send(Buffer.from(stripped, 'base64'));
+      return;
+    }
+
+    res.send(record.textContent ?? `WinIsland shared file: ${record.fileName}`);
+  });
+
+  app.get('/api/prayer-times', async (req, res) => {
+    const city = String(req.query.city || 'Cairo').trim();
+    const governorate = String(req.query.governorate || '').trim();
+    const country = String(req.query.country || 'Egypt').trim();
+    const method = String(req.query.method || 'Egyptian Survey').trim();
+    const tz = String(req.query.tz || '').trim();
+    const latNum = req.query.lat !== undefined ? Number(req.query.lat) : NaN;
+    const lngNum = req.query.lng !== undefined ? Number(req.query.lng) : NaN;
+    const hasCoords = Number.isFinite(latNum) && Number.isFinite(lngNum);
+    const methodId = resolveAladhanMethodId(method);
+
+    const now = new Date();
+    const defaultDate = `${String(now.getDate()).padStart(2, '0')}-${String(now.getMonth() + 1).padStart(2, '0')}-${now.getFullYear()}`;
+    const dateParam = /^\d{2}-\d{2}-\d{4}$/.test(String(req.query.date || ''))
+      ? String(req.query.date)
+      : defaultDate;
+
+    const coordKey = hasCoords ? `${latNum.toFixed(3)},${lngNum.toFixed(3)}` : 'no-coords';
+    const cacheKey = `${dateParam}|${country}|${city}|${coordKey}|${methodId}`;
+    const cached = prayerCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < 6 * 60 * 60 * 1000) {
+      res.json({
+        timings: cached.timings,
+        methodId: cached.methodId,
+        resolvedBy: cached.resolvedBy,
+        source: 'aladhan-cache',
+      });
+      return;
+    }
+
+    let rawTimings: Record<string, string> | null = null;
+    let resolvedBy = 'city';
+
+    if (hasCoords) {
+      const tzQuery = tz ? `&timezonestring=${encodeURIComponent(tz)}` : '';
+      rawTimings = await queryAladhan(
+        `https://api.aladhan.com/v1/timings/${dateParam}?latitude=${latNum}&longitude=${lngNum}&method=${methodId}${tzQuery}`,
+      );
+      resolvedBy = 'coordinates';
+    }
+
+    if (!rawTimings) {
+      rawTimings = await queryAladhan(
+        `https://api.aladhan.com/v1/timingsByCity/${dateParam}?city=${encodeURIComponent(city)}&country=${encodeURIComponent(country)}&method=${methodId}`,
+      );
+      resolvedBy = 'city';
+    }
+
+    if (!rawTimings) {
+      rawTimings = await queryAladhan(
+        `https://api.aladhan.com/v1/timingsByAddress/${dateParam}?address=${encodeURIComponent(`${city}, ${country}`)}&method=${methodId}`,
+      );
+      resolvedBy = 'address';
+    }
+
+    if (!rawTimings && governorate && governorate !== city) {
+      rawTimings = await queryAladhan(
+        `https://api.aladhan.com/v1/timingsByCity/${dateParam}?city=${encodeURIComponent(governorate)}&country=${encodeURIComponent(country)}&method=${methodId}`,
+      );
+      resolvedBy = 'governorate';
+    }
+
+    if (!rawTimings) {
+      res.status(502).json({ error: 'Unable to fetch official prayer times' });
+      return;
+    }
+
+    const timings = [
+      { id: 'fajr', nameAr: 'الفجر', nameEn: 'Fajr', time: normalizeAladhanTime(rawTimings.Fajr) },
+      { id: 'dhuhr', nameAr: 'الظهر', nameEn: 'Dhuhr', time: normalizeAladhanTime(rawTimings.Dhuhr) },
+      { id: 'asr', nameAr: 'العصر', nameEn: 'Asr', time: normalizeAladhanTime(rawTimings.Asr) },
+      { id: 'maghrib', nameAr: 'المغرب', nameEn: 'Maghrib', time: normalizeAladhanTime(rawTimings.Maghrib) },
+      { id: 'isha', nameAr: 'العشاء', nameEn: 'Isha', time: normalizeAladhanTime(rawTimings.Isha) },
+    ];
+
+    prayerCache.set(cacheKey, {
+      fetchedAt: Date.now(),
+      timings,
+      methodId,
+      resolvedBy,
+    });
+
+    res.json({ timings, methodId, resolvedBy, source: 'aladhan' });
+  });
+
+  const ADHAN_AUDIO_URLS: Record<string, string> = {
+    mishary: 'https://cdn.aladhan.com/audio/adhans/a9.mp3',
+    nafees: 'https://cdn.aladhan.com/audio/adhans/a1.mp3',
+    zahrani: 'https://cdn.aladhan.com/audio/adhans/a11-mansour-al-zahrani.mp3',
+    mustafa: 'https://cdn.aladhan.com/audio/adhans/a2.mp3',
+    alafasy_dubai: 'https://cdn.aladhan.com/audio/adhans/a4.mp3',
+    makkah: 'https://www.islamcan.com/audio/adhan/azan1.mp3',
+    madinah: 'https://www.islamcan.com/audio/adhan/azan2.mp3',
+    egypt: 'https://www.islamcan.com/audio/adhan/azan15.mp3',
+  };
+  // Measured leading dead-silence durations in upstream MP3 files so Adhan starts immediately
+  const ADHAN_TRIM_START_SEC: Record<string, number> = {
+    mishary: 0.95,
+    nafees: 8.75,
+    zahrani: 0,
+    mustafa: 0.4,
+    alafasy_dubai: 0.4,
+    makkah: 0.25,
+    madinah: 0.25,
+    egypt: 0.25,
+  };
+  const adhanAudioCache = new Map<string, Buffer>();
+  const adhanAudioInFlight = new Map<string, Promise<Buffer | null>>();
+
+  async function runFfmpegBuffer(input: Buffer, args: string[]): Promise<Buffer | null> {
+    const { spawn } = await import('child_process');
+    return new Promise((resolve) => {
+      try {
+        const proc = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args], {
+          stdio: ['pipe', 'pipe', 'ignore'],
+        });
+        const chunks: Buffer[] = [];
+        const timer = setTimeout(() => {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // Ignore kill error
+          }
+          resolve(null);
+        }, 5000);
+        proc.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+        proc.on('error', () => {
+          clearTimeout(timer);
+          resolve(null);
+        });
+        proc.on('close', (code) => {
+          clearTimeout(timer);
+          if (code === 0) {
+            const out = Buffer.concat(chunks);
+            resolve(out.length > 256 ? out : null);
+          } else {
+            resolve(null);
+          }
+        });
+        proc.stdin.on('error', () => {
+          // Ignore EPIPE when ffmpeg exits early
+        });
+        proc.stdin.end(input);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async function loadTrimmedAdhanAudio(voice: string): Promise<Buffer | null> {
+    const targetUrl = ADHAN_AUDIO_URLS[voice] || ADHAN_AUDIO_URLS.mishary;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      const upstream = await fetch(targetUrl, {
+        headers: { Accept: 'audio/mpeg, audio/*;q=0.9, */*;q=0.5' },
+        signal: controller.signal,
+      });
+      if (!upstream.ok) return null;
+      const rawBuf = Buffer.from(await upstream.arrayBuffer());
+      if (rawBuf.length < 4096) return null;
+      const trimSec = ADHAN_TRIM_START_SEC[voice] ?? 0;
+      if (trimSec > 0) {
+        const trimmed = await runFfmpegBuffer(rawBuf, [
+          '-f',
+          'mp3',
+          '-i',
+          'pipe:0',
+          '-ss',
+          String(trimSec),
+          '-c',
+          'copy',
+          '-f',
+          'mp3',
+          'pipe:1',
+        ]);
+        if (trimmed && trimmed.length > 4096) {
+          return trimmed;
+        }
+      }
+      return rawBuf;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  function sendBufferWithRange(
+    req: express.Request,
+    res: express.Response,
+    buf: Buffer,
+    contentType: string,
+    maxAgeSec: number,
+  ): void {
+    const total = buf.length;
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', `public, max-age=${maxAgeSec}`);
+
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+    const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+    if (match) {
+      let start = match[1] ? Number(match[1]) : 0;
+      let end = match[2] ? Number(match[2]) : total - 1;
+      if (!match[1] && match[2]) {
+        const suffixLen = Number(match[2]);
+        start = Math.max(0, total - suffixLen);
+        end = total - 1;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start >= total || start > end) {
+        res.status(416);
+        res.setHeader('Content-Range', `bytes */${total}`);
+        res.end();
+        return;
+      }
+      end = Math.min(end, total - 1);
+      const slice = buf.subarray(start, end + 1);
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      res.setHeader('Content-Length', String(slice.length));
+      res.send(slice);
+      return;
+    }
+
+    res.status(200);
+    res.setHeader('Content-Length', String(total));
+    res.send(buf);
+  }
+
+  app.get('/api/adhan-audio', async (req, res) => {
+    const rawVoice = String(req.query.voice || 'mishary').trim().toLowerCase();
+    const voiceKey = rawVoice in ADHAN_AUDIO_URLS ? rawVoice : 'mishary';
+
+    const cached = adhanAudioCache.get(voiceKey);
+    if (cached) {
+      sendBufferWithRange(req, res, cached, 'audio/mpeg', 604800);
+      return;
+    }
+
+    try {
+      let pending = adhanAudioInFlight.get(voiceKey);
+      if (!pending) {
+        pending = loadTrimmedAdhanAudio(voiceKey).finally(() => {
+          adhanAudioInFlight.delete(voiceKey);
+        });
+        adhanAudioInFlight.set(voiceKey, pending);
+      }
+      const buf = await pending;
+      if (!buf) {
+        res.status(502).json({ error: 'Unable to stream Adhan audio' });
+        return;
+      }
+      adhanAudioCache.set(voiceKey, buf);
+      sendBufferWithRange(req, res, buf, 'audio/mpeg', 604800);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Adhan audio stream failed' });
+      }
+    }
+  });
+
+  const ADHAN_INTRO_PHRASES: Record<string, Record<string, string>> = {
+    ar: {
+      fajr: 'حَانَ الْآنَ مَوْعِدُ أَذَانِ الْفَجْر',
+      dhuhr: 'حَانَ الْآنَ مَوْعِدُ أَذَانِ الظُّهْر',
+      asr: 'حَانَ الْآنَ مَوْعِدُ أَذَانِ الْعَصْر',
+      maghrib: 'حَانَ الْآنَ مَوْعِدُ أَذَانِ الْمَغْرِب',
+      isha: 'حَانَ الْآنَ مَوْعِدُ أَذَانِ الْعِشَاء',
+    },
+    en: {
+      fajr: 'It is now time for Fajr prayer',
+      dhuhr: 'It is now time for Dhuhr prayer',
+      asr: 'It is now time for Asr prayer',
+      maghrib: 'It is now time for Maghrib prayer',
+      isha: 'It is now time for Isha prayer',
+    },
+  };
+  const ADHAN_REMINDER_PHRASES: Record<string, Record<string, string>> = {
+    ar: {
+      fajr: 'مُتَبَقِّي عَشْرُ دَقَائِقَ عَلَى أَذَانِ الْفَجْر',
+      dhuhr: 'مُتَبَقِّي عَشْرُ دَقَائِقَ عَلَى أَذَانِ الظُّهْر',
+      asr: 'مُتَبَقِّي عَشْرُ دَقَائِقَ عَلَى أَذَانِ الْعَصْر',
+      maghrib: 'مُتَبَقِّي عَشْرُ دَقَائِقَ عَلَى أَذَانِ الْمَغْرِب',
+      isha: 'مُتَبَقِّي عَشْرُ دَقَائِقَ عَلَى أَذَانِ الْعِشَاء',
+    },
+    en: {
+      fajr: '10 minutes remaining until Fajr prayer',
+      dhuhr: '10 minutes remaining until Dhuhr prayer',
+      asr: '10 minutes remaining until Asr prayer',
+      maghrib: '10 minutes remaining until Maghrib prayer',
+      isha: '10 minutes remaining until Isha prayer',
+    },
+  };
+  const adhanIntroCache = new Map<string, { buf: Buffer; mime: string }>();
+  const adhanIntroInFlight = new Map<string, Promise<{ buf: Buffer; mime: string } | null>>();
+
+  async function masterPrayerAnnouncementAudio(
+    buf: Buffer,
+    mime: string,
+    isAdhanIntro: boolean,
+  ): Promise<{ buf: Buffer; mime: string }> {
+    const isMp3 = mime.includes('mpeg') || mime.includes('mp3');
+    const isPcm = mime.includes('L16') || mime.includes('pcm');
+    const inputArgs = isPcm
+      ? ['-f', 's16le', '-ar', '24000', '-ac', '1', '-i', 'pipe:0']
+      : ['-f', isMp3 ? 'mp3' : 'wav', '-i', 'pipe:0'];
+
+    // Studio broadcast voice mastering: clean sub-bass, warm radio baritone EQ, gentle reverb & smooth fade
+    const filterChain = isAdhanIntro
+      ? 'silenceremove=start_periods=1:start_silence=0.04:start_threshold=-42dB,highpass=f=75,equalizer=f=175:width_type=o:width=1.4:g=3.2,equalizer=f=2900:width_type=o:width=1.5:g=1.8,aecho=0.82:0.88:32:0.14,dynaudnorm=f=150:g=11:p=0.92'
+      : 'silenceremove=start_periods=1:start_silence=0.04:start_threshold=-42dB,highpass=f=80,equalizer=f=190:width_type=o:width=1.3:g=2.4,dynaudnorm=f=150:g=11:p=0.92';
+
+    const mastered = await runFfmpegBuffer(buf, [
+      ...inputArgs,
+      '-af',
+      filterChain,
+      '-ar',
+      '44100',
+      '-ac',
+      '2',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '128k',
+      '-f',
+      'mp3',
+      'pipe:1',
+    ]);
+    if (mastered && mastered.length > 512) {
+      return { buf: mastered, mime: 'audio/mpeg' };
+    }
+    return { buf, mime };
+  }
+
+  let edgeTtsQueue: Promise<unknown> = Promise.resolve();
+
+  function runEdgeTtsSerialized<T>(task: () => Promise<T>): Promise<T> {
+    const next = edgeTtsQueue.then(task, task);
+    edgeTtsQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async function synthesizeSingleEdgeAttempt(
+    phrase: string,
+    voiceName: string,
+    kind: 'adhan' | 'reminder',
+  ): Promise<Buffer | null> {
+    const tts = new MsEdgeTTS();
+    try {
+      await tts.setMetadata(voiceName, OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3);
+      const { audioStream } = tts.toStream(phrase, {
+        rate: kind === 'adhan' ? '-7%' : '-4%',
+        pitch: kind === 'adhan' ? '-2Hz' : '0Hz',
+      });
+      const chunks: Buffer[] = [];
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Edge TTS timeout')), 7000);
+        audioStream.on('data', (chunk: Buffer) => chunks.push(chunk));
+        audioStream.on('end', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        audioStream.on('error', (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+      const buf = Buffer.concat(chunks);
+      return buf.length > 512 ? buf : null;
+    } catch {
+      return null;
+    } finally {
+      try {
+        tts.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
+  async function synthesizeEdgeNeuralIntro(
+    phrase: string,
+    lang: 'ar' | 'en',
+    kind: 'adhan' | 'reminder',
+  ): Promise<{ buf: Buffer; mime: string } | null> {
+    // ar-EG-ShakirNeural delivers dignified Egyptian Qur'an Radio pronunciation
+    const voiceCandidates =
+      lang === 'ar'
+        ? ['ar-EG-ShakirNeural', 'ar-EG-ShakirNeural', 'ar-SA-HamedNeural']
+        : ['en-US-AndrewMultilingualNeural', 'en-US-GuyNeural'];
+
+    const rawBuf = await runEdgeTtsSerialized(async () => {
+      for (let i = 0; i < voiceCandidates.length; i += 1) {
+        const buf = await synthesizeSingleEdgeAttempt(phrase, voiceCandidates[i], kind);
+        if (buf) return buf;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      return null;
+    });
+
+    if (rawBuf) {
+      return masterPrayerAnnouncementAudio(rawBuf, 'audio/mpeg', kind === 'adhan');
+    }
+    return null;
+  }
+
+  async function synthesizeAdhanIntro(
+    phrase: string,
+    lang: 'ar' | 'en',
+    kind: 'adhan' | 'reminder' = 'adhan',
+  ): Promise<{ buf: Buffer; mime: string } | null> {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (apiKey) {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const promptText =
+        lang === 'ar'
+          ? kind === 'reminder'
+            ? `Read this Arabic prayer reminder in a warm, calm, dignified Egyptian radio announcer male voice: ${phrase}`
+            : `Read this Arabic call-to-prayer announcement slowly with deep reverence, warmth, and authentic Egyptian Qur'an Radio announcer resonance: ${phrase}`
+          : `Read this prayer announcement in a warm, calm, dignified male voice: ${phrase}`;
+
+      try {
+        const response = await Promise.race([
+          ai.models.generateContent({
+            model: 'gemini-2.5-flash-preview-tts',
+            contents: [{ role: 'user', parts: [{ text: promptText }] }],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: 'Orus' },
+                },
+              },
+            },
+          }),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 5500)),
+        ]);
+
+        const part = response?.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+        const base64Audio = part?.inlineData?.data;
+        if (base64Audio) {
+          const buf = Buffer.from(base64Audio, 'base64');
+          if (buf.length > 100) {
+            return masterPrayerAnnouncementAudio(
+              buf,
+              part?.inlineData?.mimeType || 'audio/L16;rate=24000',
+              kind === 'adhan',
+            );
+          }
+        }
+      } catch {
+        // Fall through immediately to studio-mastered Edge Neural Egyptian voice
+      }
+    }
+
+    return synthesizeEdgeNeuralIntro(phrase, lang, kind);
+  }
+
+  app.get('/api/adhan-intro', async (req, res) => {
+    const rawPrayer = String(req.query.prayer || 'asr').trim().toLowerCase();
+    const rawLang: 'ar' | 'en' =
+      String(req.query.lang || 'ar').trim().toLowerCase() === 'en' ? 'en' : 'ar';
+    const rawKind: 'adhan' | 'reminder' =
+      String(req.query.kind || 'adhan').trim().toLowerCase() === 'reminder' ? 'reminder' : 'adhan';
+    const phraseGroup = rawKind === 'reminder' ? ADHAN_REMINDER_PHRASES : ADHAN_INTRO_PHRASES;
+    const langTable = phraseGroup[rawLang];
+    const prayerKey = rawPrayer in langTable ? rawPrayer : 'asr';
+    const phrase = langTable[prayerKey];
+    const cacheKey = `v5:${rawKind}:${rawLang}:${prayerKey}`;
+
+    const cached = adhanIntroCache.get(cacheKey);
+    if (cached) {
+      sendBufferWithRange(req, res, cached.buf, cached.mime, 604800);
+      return;
+    }
+
+    try {
+      let pending = adhanIntroInFlight.get(cacheKey);
+      if (!pending) {
+        pending = synthesizeAdhanIntro(phrase, rawLang, rawKind).finally(() => {
+          adhanIntroInFlight.delete(cacheKey);
+        });
+        adhanIntroInFlight.set(cacheKey, pending);
+      }
+
+      const result = await pending;
+      if (!result) {
+        res.status(502).json({ error: 'Unable to synthesize realistic prayer voice' });
+        return;
+      }
+
+      adhanIntroCache.set(cacheKey, result);
+      sendBufferWithRange(req, res, result.buf, result.mime, 604800);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Prayer voice synthesis failed' });
+      }
+    }
+  });
+
+  const STATIC_USD_RATES: Record<string, number> = {
+    USD: 1,
+    IDR: 16205,
+    EGP: 49.5,
+    SAR: 3.75,
+    AED: 3.6725,
+    EUR: 0.92,
+    GBP: 0.79,
+    TRY: 34.4,
+    MYR: 4.42,
+    JPY: 154.2,
+    KWD: 0.307,
+    QAR: 3.64,
+  };
+  let exchangeCache: { fetchedAt: number; rates: Record<string, number>; source: string } = {
+    fetchedAt: 0,
+    rates: STATIC_USD_RATES,
+    source: 'offline-fallback',
+  };
+
+  app.get('/api/exchange-rates', async (_req, res) => {
+    const twelveHoursMs = 12 * 60 * 60 * 1000;
+    if (exchangeCache.fetchedAt > 0 && Date.now() - exchangeCache.fetchedAt < twelveHoursMs) {
+      res.json({
+        base: 'USD',
+        rates: exchangeCache.rates,
+        source: 'cache',
+        fetchedAt: exchangeCache.fetchedAt,
+      });
+      return;
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 4000);
+      const response = await fetch('https://open.er-api.com/v6/latest/USD', {
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      if (response.ok) {
+        const json = (await response.json()) as {
+          result?: string;
+          rates?: Record<string, number>;
+        };
+        if (json?.rates && typeof json.rates === 'object' && json.rates.USD) {
+          const merged = { ...STATIC_USD_RATES, ...json.rates };
+          exchangeCache = { fetchedAt: Date.now(), rates: merged, source: 'live' };
+          res.json({
+            base: 'USD',
+            rates: merged,
+            source: 'live',
+            fetchedAt: exchangeCache.fetchedAt,
+          });
+          return;
+        }
+      }
+    } catch {
+      // Fallback to cached/static rates when offline
+    }
+
+    exchangeCache = {
+      fetchedAt: Date.now(),
+      rates: exchangeCache.rates,
+      source: 'offline-fallback',
+    };
+    res.json({
+      base: 'USD',
+      rates: exchangeCache.rates,
+      source: 'offline-fallback',
+      fetchedAt: exchangeCache.fetchedAt,
+    });
+  });
+
+  const weatherCache = new Map<
+    string,
+    { fetchedAt: number; tempC: number; symbolCode: string; condition: string }
+  >();
+
+  app.get('/api/weather', async (req, res) => {
+    const rawLat = Number(req.query.lat ?? 30.0444);
+    const rawLng = Number(req.query.lng ?? 31.2357);
+    const lat = Number.isFinite(rawLat) ? Math.max(-85, Math.min(85, rawLat)) : 30.0444;
+    const lng = Number.isFinite(rawLng) ? Math.max(-180, Math.min(180, rawLng)) : 31.2357;
+    const cityLabel = String(req.query.city ?? 'Cairo').slice(0, 60);
+    const cacheKey = `${lat.toFixed(2)},${lng.toFixed(2)}`;
+    const cached = weatherCache.get(cacheKey);
+    const thirtyMinMs = 30 * 60 * 1000;
+
+    if (cached && Date.now() - cached.fetchedAt < thirtyMinMs) {
+      res.json({
+        tempC: cached.tempC,
+        symbolCode: cached.symbolCode,
+        condition: cached.condition,
+        cityLabel,
+        source: 'met-norway',
+      });
+      return;
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 4500);
+      const url = `https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=${lat.toFixed(2)}&lon=${lng.toFixed(2)}`;
+      const response = await fetch(url, {
+        headers: {
+          'User-Agent': 'WinIslandStudio/1.3.1 (https://winisland.app)',
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+
+      if (response.ok) {
+        const json = (await response.json()) as {
+          properties?: {
+            timeseries?: Array<{
+              data?: {
+                instant?: { details?: { air_temperature?: number } };
+                next_1_hours?: { summary?: { symbol_code?: string } };
+              };
+            }>;
+          };
+        };
+        const first = json?.properties?.timeseries?.[0];
+        const tempRaw = first?.data?.instant?.details?.air_temperature;
+        const symbolCode =
+          first?.data?.next_1_hours?.summary?.symbol_code || 'partlycloudy_day';
+        if (typeof tempRaw === 'number' && Number.isFinite(tempRaw)) {
+          const tempC = Math.round(tempRaw);
+          const condition = symbolCode.replace(/_/g, ' ').replace(/\b(day|night)\b/g, '').trim();
+          weatherCache.set(cacheKey, {
+            fetchedAt: Date.now(),
+            tempC,
+            symbolCode,
+            condition,
+          });
+          res.json({
+            tempC,
+            symbolCode,
+            condition,
+            cityLabel,
+            source: 'met-norway',
+          });
+          return;
+        }
+      }
+    } catch {
+      // Fallback when MET Norway is unreachable
+    }
+
+    res.json({
+      tempC: cached?.tempC ?? 24,
+      symbolCode: cached?.symbolCode ?? 'partlycloudy_day',
+      condition: cached?.condition ?? 'partly cloudy',
+      cityLabel,
+      source: 'fallback',
+    });
+  });
+
+  app.post('/api/ask', async (req, res) => {
+    const prompt = String(req.body?.prompt ?? '').trim().slice(0, 1200);
+    const lang = req.body?.lang === 'ar' ? 'ar' : 'en';
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+
+    const sendChunk = (chunk: string) => {
+      res.write(`data: ${JSON.stringify({ chunk })}\n\n`);
+    };
+    const sendDone = () => {
+      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+      res.end();
+    };
+
+    if (!prompt) {
+      sendChunk(
+        lang === 'ar'
+          ? 'اكتب سؤالك أو معادلة تنتهي بعلامة = أو اضغط Tab للترجمة الفورية.'
+          : 'Type a question, a math sum ending with =, or press Tab to translate.',
+      );
+      sendDone();
+      return;
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      const offlineMsg =
+        lang === 'ar'
+          ? `اسأل WinIsland: "${prompt}". يمكنك أيضاً حساب المعادلات (مثل 12 * 7 =) أو تحويل العملات (مثل 100 usd to idr =) أو الترجمة بالضغط على Tab بدون اتصال.`
+          : `WinIsland Notch ready for "${prompt}". Tip: type sums ending in = for Quick Math, "100 usd to idr =" for Currency, or press Tab for Translate.`;
+      for (const word of offlineMsg.split(/(?<=\s)/)) {
+        sendChunk(word);
+      }
+      sendDone();
+      return;
+    }
+
+    const slowTimer = setTimeout(() => {
+      try {
+        res.write(`data: ${JSON.stringify({ status: 'slow' })}\n\n`);
+      } catch {
+        // Ignore if response already closed
+      }
+    }, 6500);
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+      const stream = await ai.models.generateContentStream({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are WinIsland, a concise Windows 11 Dynamic Island assistant. Answer clearly in 1 to 3 crisp sentences that fit comfortably inside a compact top-screen notch card. Reply in the user language.',
+        },
+      });
+
+      let emitted = false;
+      for await (const chunk of stream) {
+        const text = chunk.text;
+        if (text) {
+          if (!emitted) clearTimeout(slowTimer);
+          emitted = true;
+          sendChunk(text);
+        }
+      }
+      clearTimeout(slowTimer);
+      if (!emitted) {
+        sendChunk(
+          lang === 'ar'
+            ? 'تم حظر الرد بواسطة مرشح الأمان — جرّب صياغة السؤال بشكل مختلف.'
+            : 'Response was filtered or empty — try rephrasing your question.',
+        );
+      }
+      sendDone();
+    } catch (err) {
+      clearTimeout(slowTimer);
+      const errMsg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+      let friendlyMsg: string;
+      if (errMsg.includes('429') || errMsg.includes('quota') || errMsg.includes('rate')) {
+        friendlyMsg =
+          lang === 'ar'
+            ? 'تم تجاوز حد الطلبات مؤقتاً — حاول مرة أخرى بعد لحظات (الحاسبة = والـ OCR يعملان بدون اتصال).'
+            : 'Gemini rate limit reached — please try again in a moment (Quick math = & OCR work offline).';
+      } else if (errMsg.includes('safety') || errMsg.includes('blocked') || errMsg.includes('403')) {
+        friendlyMsg =
+          lang === 'ar'
+            ? 'تعذر تنفيذ الطلب (محظور أو مرفوض من الخادم) — جرّب صياغة أخرى أو تأكد من صلاحية المفتاح.'
+            : 'Request was blocked by Gemini safety or access policy — try rephrasing or check permissions.';
+      } else if (
+        errMsg.includes('timeout') ||
+        errMsg.includes('abort') ||
+        errMsg.includes('deadline')
+      ) {
+        friendlyMsg =
+          lang === 'ar'
+            ? 'الاستجابة بطيئة حالياً من Gemini — حاول مجدداً بعد قليل.'
+            : 'Gemini is responding slowly right now — please try again shortly.';
+      } else {
+        friendlyMsg =
+          lang === 'ar'
+            ? 'أنت غير متصل أو تعذر الوصول لـ Gemini — الحاسبة (=) والعملات وOCR يعملون دون إنترنت.'
+            : 'Gemini is offline or unreachable — Quick math (=), Currency, and Smart OCR work offline.';
+      }
+      sendChunk(friendlyMsg);
+      sendDone();
+    }
+  });
+
+  app.post('/api/translate', async (req, res) => {
+    const text = String(req.body?.text ?? '').trim().slice(0, 1000);
+    const targetLang = String(req.body?.targetLang || 'English').trim();
+    const sourceLang = String(req.body?.sourceLang || 'Auto').trim();
+
+    if (!text) {
+      res.json({ detectedLang: sourceLang === 'Auto' ? 'English' : sourceLang, translation: '' });
+      return;
+    }
+
+    const offlineDictionary: Record<string, Record<string, string>> = {
+      'good morning': {
+        Indonesian: 'Selamat pagi',
+        Arabic: 'صباح الخير',
+        English: 'Good morning',
+        Spanish: 'Buenos días',
+      },
+      'selamat pagi': {
+        English: 'Good morning',
+        Arabic: 'صباح الخير',
+        Indonesian: 'Selamat pagi',
+      },
+      'صباح الخير': {
+        English: 'Good morning',
+        Indonesian: 'Selamat pagi',
+        Arabic: 'صباح الخير',
+      },
+      'thank you': {
+        Indonesian: 'Terima kasih',
+        Arabic: 'شكراً لك',
+        English: 'Thank you',
+        Spanish: 'Gracias',
+      },
+      'terima kasih': {
+        English: 'Thank you',
+        Arabic: 'شكراً لك',
+        Indonesian: 'Terima kasih',
+      },
+      'hello': {
+        Indonesian: 'Halo',
+        Arabic: 'مرحباً',
+        English: 'Hello',
+        Spanish: 'Hola',
+      },
+    };
+
+    const detectOfflineLang = (input: string): string => {
+      if (/[\u0600-\u06FF]/.test(input)) return 'Arabic';
+      if (/\b(selamat|terima kasih|apa kabar|bagaimana|pagi|malam)\b/i.test(input)) {
+        return 'Indonesian';
+      }
+      return sourceLang && sourceLang !== 'Auto' ? sourceLang : 'English';
+    };
+
+    const offlineLookup = () => {
+      const detectedLang = detectOfflineLang(text);
+      const exact = offlineDictionary[text.toLowerCase()]?.[targetLang];
+      return {
+        detectedLang,
+        translation: exact || `[${targetLang}] ${text}`,
+      };
+    };
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      res.json(offlineLookup());
+      return;
+    }
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Translate the following text to ${targetLang}${sourceLang !== 'Auto' ? ` from ${sourceLang}` : ''}. Text: """${text}"""`,
+        config: {
+          systemInstruction:
+            'Detect the source language name in English (e.g. Indonesian, Arabic, English, Spanish) and provide an accurate natural translation.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              detectedLang: { type: Type.STRING },
+              translation: { type: Type.STRING },
+            },
+          },
+        },
+      });
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        detectedLang?: string;
+        translation?: string;
+      };
+      if (parsed?.translation) {
+        res.json({
+          detectedLang: parsed.detectedLang || detectOfflineLang(text),
+          translation: parsed.translation,
+        });
+        return;
+      }
+    } catch {
+      // Fallback gracefully
+    }
+
+    res.json(offlineLookup());
+  });
+
+  app.post('/api/ical-events', async (req, res) => {
+    const rawUrl = String(req.body?.url ?? '').trim();
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Calendar iCal URL is required' });
+      return;
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ error: 'Invalid URL format' });
+      return;
+    }
+
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+      res.status(400).json({ error: 'Only http/https iCal links are supported' });
+      return;
+    }
+
+    const host = parsedUrl.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host.startsWith('169.254.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.')
+    ) {
+      res.status(400).json({ error: 'Local or private network URLs are not allowed' });
+      return;
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 6000);
+      const response = await fetch(parsedUrl.toString(), {
+        signal: controller.signal,
+        headers: { Accept: 'text/calendar, text/plain, */*' },
+      });
+      clearTimeout(timeout);
+      if (!response.ok) {
+        res.status(502).json({ error: `Calendar feed returned HTTP ${response.status}` });
+        return;
+      }
+      const text = await response.text();
+      if (!text.includes('BEGIN:VCALENDAR')) {
+        res.status(422).json({ error: 'URL did not return a valid iCal (.ics) feed' });
+        return;
+      }
+      res.json({ ok: true, icsText: text.slice(0, 500_000) });
+    } catch {
+      res.status(502).json({ error: 'Could not reach the calendar iCal link' });
+    }
+  });
+
+  function collectElectronDesktopBundle(): Array<{ name: string; data: Buffer | string }> {
+    const distDir = path.join(__dirname, 'dist');
+    const distIndex = path.join(distDir, 'index.html');
+    const distAssetsDir = path.join(distDir, 'assets');
+
+    // Ensure production dist/ exists (auto-build once if missing)
+    const hasDistJs =
+      fs.existsSync(distIndex) &&
+      fs.existsSync(distAssetsDir) &&
+      fs.readdirSync(distAssetsDir).some((f) => f.endsWith('.js'));
+
+    if (!hasDistJs) {
+      execSync('npm run build', { cwd: __dirname, stdio: 'pipe', timeout: 60000 });
+    }
+
+    const bundle: Array<{ name: string; data: Buffer | string }> = [
+      { name: '1-INSTALL-AND-RUN-NUSA.bat', data: generateElectronInstallBat() },
+      { name: '2-BUILD-STANDALONE-EXE.bat', data: generateBuildExeBat() },
+      { name: 'Uninstall-NUSA.bat', data: generateUninstallBat() },
+      { name: 'package.json', data: generateElectronPackageJson() },
+      { name: 'electron-main.cjs', data: generateElectronMainCjs() },
+      { name: 'preload.cjs', data: generateElectronPreloadCjs() },
+    ];
+
+    if (fs.existsSync(distIndex)) {
+      bundle.push({ name: 'app/index.html', data: fs.readFileSync(distIndex) });
+    }
+
+    if (fs.existsSync(distAssetsDir)) {
+      for (const fileName of fs.readdirSync(distAssetsDir)) {
+        // Never ship user reference screenshots in the user's app bundle
+        if (fileName === 'aistudio') continue;
+        const full = path.join(distAssetsDir, fileName);
+        if (fs.statSync(full).isFile() && /\.(js|css|woff2|svg|png)$/i.test(fileName)) {
+          bundle.push({ name: `app/assets/${fileName}`, data: fs.readFileSync(full) });
+        }
+      }
+    }
+
+    const iconFiles = [
+      'nusa-icon.ico',
+      'nusa-icon-512.png',
+      'nusa-icon-192.png',
+      'favicon.ico',
+      'winisland-tray-icon.svg',
+    ];
+    for (const iconName of iconFiles) {
+      const fromDist = path.join(distDir, iconName);
+      const fromPublic = path.join(__dirname, 'public', iconName);
+      const chosen = fs.existsSync(fromDist) ? fromDist : fs.existsSync(fromPublic) ? fromPublic : null;
+      if (chosen) {
+        bundle.push({ name: `app/${iconName}`, data: fs.readFileSync(chosen) });
+      }
+    }
+
+    return bundle;
+  }
+
+  app.get('/api/download-installer', (_req, res) => {
+    try {
+      const coreBundle = collectElectronDesktopBundle();
+      const innerZip = buildZipArchive(coreBundle);
+      const cmdContent = generateElectronSelfExtractingCmd(innerZip);
+      const buf = Buffer.from(cmdContent, 'utf8');
+      res.status(200);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', 'attachment; filename="Install-NUSA.cmd"');
+      res.setHeader('Content-Length', String(buf.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(buf);
+    } catch (err) {
+      console.error('Failed to build Install-NUSA.cmd:', err);
+      res.status(500).json({ error: 'Unable to generate Install-NUSA.cmd' });
+    }
+  });
+
+  app.get('/api/download-zip', (_req, res) => {
+    try {
+      const coreBundle = collectElectronDesktopBundle();
+      const entries: Array<{ name: string; data: Buffer | string }> = [
+        ...coreBundle,
+        {
+          name: 'README.txt',
+          data: [
+            'NUSA for Windows 10/11 - Version 1.3.1 (Real Electron Desktop Edition)',
+            'Made by YAMEN ELRAYS STUDIO',
+            '======================================================================',
+            '',
+            'GUARANTEED INSTALLATION (3 STEPS):',
+            '1. Right-click NusaSetup.zip and choose "Extract All...".',
+            '2. Double-click "1-INSTALL-AND-RUN-NUSA.bat".',
+            '   - Checks Node.js (and installs Node.js LTS via winget or opens nodejs.org if missing).',
+            '   - Installs the official Electron desktop engine once (~30-60s).',
+            '   - Creates a Desktop shortcut (NUSA) with the official icon and launches',
+            '     the true frameless, transparent, click-through Dynamic Notch at the top of your screen!',
+            '3. (Optional) Double-click "2-BUILD-STANDALONE-EXE.bat" anytime to compile a',
+            '   standalone portable NUSA-Portable-1.3.1.exe.',
+            '',
+            'UNINSTALL:',
+            '- Double-click "Uninstall-NUSA.bat" anytime to remove NUSA completely.',
+          ].join('\r\n'),
+        },
+      ];
+
+      const zipBuffer = buildZipArchive(entries);
+      res.status(200);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="NusaSetup.zip"');
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(zipBuffer);
+    } catch (err) {
+      console.error('Failed to build NusaSetup.zip:', err);
+      res.status(500).json({ error: 'Unable to package NusaSetup.zip' });
+    }
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+
+    // When HMR is disabled, Vite 8 still injects /@vite/client which tries to open a WebSocket
+    // on port 24678 and throws "WebSocket closed without opened.". Serve a clean no-WS shim
+    // that preserves CSS style injection and HMR module API exports without opening any socket.
+    if (hmrDisabled) {
+      const noWsViteClient = `
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (!url.startsWith('.') && !url.startsWith('/')) return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const search = url.slice(pathname.length);
+  const hashIdx = search.indexOf('#');
+  const query = hashIdx >= 0 ? search.slice(0, hashIdx) : search;
+  const hash = hashIdx >= 0 ? search.slice(hashIdx) : '';
+  return pathname + (query ? query + '&' + queryToInject : '?' + queryToInject) + hash;
+}
+export class ErrorOverlay extends HTMLElement {}
+`;
+      app.get('/@vite/client', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(noWsViteClient);
+      });
+    }
+
+    const vitePromise = createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: !hmrDisabled,
+        ws: hmrDisabled ? false : { server: httpServer },
+      },
+      appType: 'spa',
+    });
+
+    vitePromise.catch((err) => {
+      console.error('Failed to initialize Vite middleware:', err);
+    });
+
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
+  } else {
+    const distDir = path.join(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`WinIsland Studio server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start WinIsland Studio server:', err);
+  process.exit(1);
+});

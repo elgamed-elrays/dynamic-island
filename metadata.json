@@ -1,0 +1,6 @@
+{
+  "name": "NUSA",
+  "description": "A living Dynamic Notch for Windows 11 with prayer times, live Adhan, music, file shelf, focus timer, and system controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

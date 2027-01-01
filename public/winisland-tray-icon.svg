@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="nusaOuter" x1="64" y1="4" x2="64" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F7F8FC" />
+      <stop offset="48%" stop-color="#E7E8FB" />
+      <stop offset="100%" stop-color="#9A94F8" />
+    </linearGradient>
+    <filter id="eyeGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3.2" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- White-to-lavender rounded squircle tile -->
+  <rect x="4" y="4" width="120" height="120" rx="34" fill="url(#nusaOuter)" />
+
+  <!-- Deep obsidian inner visor -->
+  <rect x="20" y="26" width="88" height="76" rx="28" fill="#0B0C10" />
+
+  <!-- Glowing white pill eyes -->
+  <g filter="url(#eyeGlow)">
+    <rect x="42" y="49" width="14" height="28" rx="7" fill="#FFFFFF" />
+    <rect x="72" y="49" width="14" height="28" rx="7" fill="#FFFFFF" />
+  </g>
+</svg>
