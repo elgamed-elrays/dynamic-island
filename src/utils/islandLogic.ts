@@ -50,6 +50,7 @@ export const ALL_DOCK_PAGE_OPTIONS: Array<{
   { id: 'prayer', labelEn: 'Prayer', labelAr: 'الصلاة' },
   { id: 'resting', labelEn: 'Today', labelAr: 'اليوم' },
   { id: 'widgets', labelEn: 'Widgets', labelAr: 'الودجت' },
+  { id: 'clipboard', labelEn: 'Clipboard', labelAr: 'الحافظة' },
 ];
 
 export const DEFAULT_DOCK_PAGES: IslandMode[] = [
@@ -982,6 +983,8 @@ export function resolveCollapsedMode(
 ): IslandMode {
   if (currentMode === 'closed') return 'closed';
   if (currentMode === 'adhan') return 'adhan';
+  if (currentMode === 'performance') return 'performance';
+  if (currentMode === 'downloads') return 'downloads';
   if ((currentMode === 'music' || currentMode === 'lyrics') && activity.isPlaying) {
     return currentMode;
   }
