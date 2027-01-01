@@ -68,6 +68,9 @@ import {
   shouldTriggerWaterReminder,
   SystemEventInput,
 } from './utils/islandLogic';
+import type { PerformanceSnapshot } from './utils/systemPerformance';
+import type { DownloadItem } from './utils/downloadWatcher';
+import { previewOf, pushClipboardEntry } from './utils/clipboardWatcher';
 import { getCitySolarOffset, getGovernorateForCity } from './data/prayerLocations';
 import { audioEngine } from './utils/audioEngine';
 import { getTranslations } from './i18n/translations';
@@ -138,13 +141,14 @@ function loadSavedTodos(): TodoItem[] {
 }
 
 function loadSavedClipboard(): ClipboardEntry[] {
+  // Only real copies: the desktop shell fills this from the Windows clipboard.
   try {
     const raw = localStorage.getItem(STORAGE_KEY_CLIPBOARD);
-    if (!raw) return INITIAL_CLIPBOARD_ENTRIES;
+    if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : INITIAL_CLIPBOARD_ENTRIES;
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
-    return INITIAL_CLIPBOARD_ENTRIES;
+    return [];
   }
 }
 
@@ -224,6 +228,7 @@ export default function App() {
     );
   });
   const [activeAdhanPrayer, setActiveAdhanPrayer] = useState<PrayerTimeItem | null>(null);
+  const musicPausedForAdhanRef = useRef(false);
 
   // Media player state
   const [trackIndex, setTrackIndex] = useState(0);
@@ -281,8 +286,8 @@ export default function App() {
   const [wifiConnected, setWifiConnected] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
-  const [wifiSsid, setWifiSsid] = useState('Home-5G');
-  const [wifiSignalPct, setWifiSignalPct] = useState(92);
+  const [wifiSsid, setWifiSsid] = useState('');
+  const [wifiSignalPct, setWifiSignalPct] = useState(0);
   const [ethernetConnected, setEthernetConnected] = useState(false);
   const [usbConnected, setUsbConnected] = useState(false);
   const [bluetoothConnected, setBluetoothConnected] = useState(true);
@@ -292,6 +297,28 @@ export default function App() {
   const [nightLight, setNightLight] = useState(false);
   const [capsLockOn, setCapsLockOn] = useState(false);
   const [inputLang, setInputLang] = useState<'en' | 'ar'>('en');
+  const [performance, setPerformance] = useState<PerformanceSnapshot | null>(null);
+  const [downloads, setDownloads] = useState<DownloadItem[] | null>(null);
+  const [nowPlaying, setNowPlaying] = useState<{
+    available: boolean;
+    title: string | null;
+    artist: string | null;
+    album: string | null;
+    positionSec: number | null;
+    durationSec: number | null;
+    playing: boolean;
+  } | null>(null);
+  const [lyrics, setLyrics] = useState<{
+    loaded: boolean;
+    found: boolean;
+    lines: Array<{ time: number; text: string }>;
+  } | null>(null);
+  const [wifiState, setWifiState] = useState<{
+    available: boolean;
+    ssid: string | null;
+    signalPct: number | null;
+    connected: boolean;
+  } | null>(null);
   const [osd, setOsd] = useState<OsdState>({
     kind: 'volume',
     value: 68,
@@ -395,6 +422,171 @@ export default function App() {
       setMode(resolved);
     }
   }, [expanded, mode, isPlaying, timerRunning, callAccepted]);
+
+  // Game performance: only the desktop shell asks for it, and only a running game puts
+  // the notch into the performance panel. No game, no mode, no panel, no polling cost.
+  useEffect(() => {
+    if (!searchFlags.desktop && !searchFlags.electron) return;
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const poll = async () => {
+      try {
+        const res = await fetch('/api/system/performance');
+        if (!res.ok) throw new Error('performance unavailable');
+        const snapshot = (await res.json()) as PerformanceSnapshot;
+        if (cancelled) return;
+        if (snapshot.game) {
+          setPerformance(snapshot);
+          setMode((current) => (current === 'performance' ? current : 'performance'));
+        } else {
+          setPerformance(null);
+          setMode((current) => (current === 'performance' ? 'resting' : current));
+        }
+      } catch {
+        if (!cancelled) setPerformance(null);
+      } finally {
+        if (!cancelled) timer = window.setTimeout(poll, 2000);
+      }
+    };
+
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [searchFlags.desktop, searchFlags.electron]);
+
+  // Downloads: the desktop shell watches the Downloads folder. Nothing is shown, and
+  // nothing is polled, when no file is moving.
+  useEffect(() => {
+    if (!searchFlags.desktop && !searchFlags.electron) return;
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const poll = async () => {
+      try {
+        const res = await fetch('/api/downloads');
+        if (!res.ok) throw new Error('downloads unavailable');
+        const payload = (await res.json()) as { items: DownloadItem[] };
+        if (cancelled) return;
+        const items = Array.isArray(payload.items) ? payload.items : [];
+        setDownloads(items.length > 0 ? items : null);
+        if (items.length > 0) {
+          setMode((current) => (current === 'downloads' || current === 'performance' ? current : 'downloads'));
+        } else {
+          setMode((current) => (current === 'downloads' ? 'resting' : current));
+        }
+      } catch {
+        if (!cancelled) setDownloads(null);
+      } finally {
+        if (!cancelled) timer = window.setTimeout(poll, 1200);
+      }
+    };
+
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [searchFlags.desktop, searchFlags.electron]);
+
+  // Clipboard history: the desktop shell reads the real clipboard and keeps the list.
+  useEffect(() => {
+    if (!searchFlags.desktop && !searchFlags.electron) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    let lastText = '';
+
+    const poll = async () => {
+      try {
+        const res = await fetch('/api/clipboard');
+        if (!res.ok) throw new Error('clipboard unavailable');
+        const reading = (await res.json()) as { supported: boolean; text: string };
+        if (!cancelled && reading.supported && reading.text && reading.text !== lastText) {
+          lastText = reading.text;
+          setClipboardEntries((prev) => pushClipboardEntry(prev, reading.text));
+        }
+      } catch {
+        // A clipboard read can fail when nothing is focused; just try again next tick.
+      } finally {
+        if (!cancelled) timer = window.setTimeout(poll, 1500);
+      }
+    };
+
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [searchFlags.desktop, searchFlags.electron]);
+
+  // Real now-playing and Wi-Fi, desktop shell only. A browser visitor never asks.
+  useEffect(() => {
+    if (!searchFlags.desktop && !searchFlags.electron) return;
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const poll = async () => {
+      try {
+        const [playingRes, wifiRes] = await Promise.all([
+          fetch('/api/system/now-playing'),
+          fetch('/api/system/wifi'),
+        ]);
+        if (cancelled) return;
+        if (playingRes.ok) setNowPlaying((await playingRes.json()) as typeof nowPlaying);
+        if (wifiRes.ok) setWifiState((await wifiRes.json()) as typeof wifiState);
+      } catch {
+        // No system source available: the panel stays honest and empty.
+      } finally {
+        if (!cancelled) timer = window.setTimeout(poll, 2000);
+      }
+    };
+
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [searchFlags.desktop, searchFlags.electron]);
+
+  useEffect(() => {
+    if (!wifiState) return;
+    setWifiSsid(wifiState.ssid ?? '');
+    setWifiSignalPct(wifiState.signalPct ?? 0);
+  }, [wifiState]);
+
+  // Lyrics for the track that is actually playing, from lrclib (free, no key).
+  useEffect(() => {
+    // ?track=&artist= previews the lyrics panel for a named song when no player is
+    // connected (used by the site preview and by tests); real playback always wins.
+    const previewParams = new URLSearchParams(window.location.search);
+    const previewTitle = previewParams.get('track');
+    const title = nowPlaying?.available ? nowPlaying.title : previewTitle;
+    const previewArtist = previewParams.get('artist');
+    if (!title) {
+      setLyrics(null);
+      return;
+    }
+    let cancelled = false;
+    const params = new URLSearchParams({ title });
+    const artistForQuery = nowPlaying?.available ? nowPlaying.artist : previewArtist;
+    if (artistForQuery) params.set('artist', artistForQuery);
+    if (nowPlaying?.album) params.set('album', nowPlaying.album);
+    if (nowPlaying?.durationSec) params.set('duration', String(nowPlaying.durationSec));
+    fetch(`/api/lyrics?${params.toString()}`)
+      .then((res) => (res.ok ? res.json() : { found: false, lines: [] }))
+      .then((body: { found: boolean; lines: Array<{ time: number; text: string }> }) => {
+        if (cancelled) return;
+        setLyrics({ loaded: true, found: Boolean(body.found), lines: body.lines ?? [] });
+      })
+      .catch(() => {
+        if (!cancelled) setLyrics({ loaded: true, found: false, lines: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [nowPlaying?.available, nowPlaying?.title, nowPlaying?.artist, nowPlaying?.album, nowPlaying?.durationSec]);
 
   const t = useMemo(() => getTranslations(lang), [lang]);
   const currentTrack = SEED_TRACKS[trackIndex % SEED_TRACKS.length];
@@ -663,10 +855,22 @@ export default function App() {
 
     const isAdhanTime = alert.kind === 'at_time';
     const shouldPlayAdhanAudio = curSettings.prayerSound || isPreview;
+    // Pause the system player with the same media key the music panel uses, and resume
+    // it when the adhan is dismissed. Windows media keys are a toggle, so it is sent once
+    // on the way in and once on the way out.
+    const mediaBridge = (
+      window as unknown as { nusaElectron?: { sendMediaKey?: (a: string) => void } }
+    ).nusaElectron;
+    const pauseSystemMusic = () => {
+      if (!searchFlags.electron || !mediaBridge?.sendMediaKey) return false;
+      mediaBridge.sendMediaKey('playpause');
+      return true;
+    };
     if (isAdhanTime) {
       setActiveAdhanPrayer(alert.prayer);
       setMode('adhan');
       setExpanded(false);
+      musicPausedForAdhanRef.current = pauseSystemMusic();
       if (shouldPlayAdhanAudio) {
         audioEngine.playRealAdhan(curSettings.prayerAdhanVoice || 'mishary', {
           prayerId: alert.prayer.id,
@@ -1887,6 +2091,20 @@ export default function App() {
 
   const handleBrightnessTrigger = (nextVal: number) => {
     setBrightness(nextVal);
+    // Real screen brightness through the OS; the overlay is drawn either way, but the
+    // number on it is the value the panel actually took.
+    if (searchFlags.desktop || searchFlags.electron) {
+      fetch('/api/system/brightness', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ percent: nextVal }),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((body: { available: boolean; percent: number | null } | null) => {
+          if (body?.available && typeof body.percent === 'number') setBrightness(body.percent);
+        })
+        .catch(() => {});
+    }
     if (!settings.hudBrightness) return;
     showTransientOsd({
       kind: 'brightness',
@@ -2154,6 +2372,13 @@ export default function App() {
 
   const handleDismissAdhan = () => {
     audioEngine.stopAdhan();
+    if (musicPausedForAdhanRef.current) {
+      const bridge = (
+        window as unknown as { nusaElectron?: { sendMediaKey?: (a: string) => void } }
+      ).nusaElectron;
+      bridge?.sendMediaKey?.('playpause');
+      musicPausedForAdhanRef.current = false;
+    }
     if (notifReturnTimerRef.current !== null) {
       window.clearTimeout(notifReturnTimerRef.current);
       notifReturnTimerRef.current = null;
@@ -2548,8 +2773,42 @@ export default function App() {
     }).catch(() => {});
   };
 
+  // To-do reminders: same idea as the water and prayer alerts, driven by the due time.
+  useEffect(() => {
+    const check = () => {
+      const now = Date.now();
+      const due = todos.find(
+        (todo) => !todo.done && todo.dueAt && todo.dueAt <= now && !todo.remindedAt,
+      );
+      if (!due) return;
+      setTodos((prev) =>
+        prev.map((todo) => (todo.id === due.id ? { ...todo, remindedAt: now } : todo)),
+      );
+      pushNotchNotification(
+        {
+          id: `todo-${due.id}-${now}`,
+          app: 'To-do',
+          titleAr: 'مهمة مستحقة',
+          titleEn: 'Task due now',
+          bodyAr: due.title,
+          bodyEn: due.title,
+          timeLabel: new Date(now).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
+        },
+        { durationMs: 9000, sound: 'osd', forceShow: true },
+      );
+    };
+    const interval = window.setInterval(check, 20_000);
+    check();
+    return () => window.clearInterval(interval);
+  }, [todos, lang, pushNotchNotification]);
+
   const sharedIslandProps = {
     mode,
+    performance,
+    downloads,
+    nowPlaying,
+    lyrics,
+    wifi: wifiState,
     expanded,
     config,
     settings,
@@ -2726,8 +2985,11 @@ export default function App() {
       ),
     onDeleteClipboard: (id: string) =>
       setClipboardEntries((prev) => prev.filter((c) => c.id !== id)),
-    onAddTodo: (title: string) =>
-      setTodos((prev) => [{ id: `todo-${Date.now()}`, title, done: false }, ...prev]),
+    onAddTodo: (title: string, dueAt?: number | null) =>
+      setTodos((prev) => [
+        { id: `todo-${Date.now()}`, title, done: false, dueAt: dueAt ?? null, remindedAt: null },
+        ...prev,
+      ]),
     onToggleTodo: (id: string) =>
       setTodos((prev) =>
         prev.map((item) => (item.id === id ? { ...item, done: !item.done } : item)),
@@ -2784,8 +3046,10 @@ export default function App() {
             : 'bg-[#04060A]'
       }`}
     >
-      {/* LIVE NUSA DYNAMIC NOTCH AT THE TOP (SETTINGS INSIDE THE NOTCH) */}
-      <DynamicIsland {...sharedIslandProps} />
+      {/* LIVE NUSA DYNAMIC NOTCH AT THE TOP (SETTINGS INSIDE THE NOTCH).
+          Not on the landing page: the preview inside the mockup frame is the only notch
+          there, so nothing floats above the hero. */}
+      {!showDownloadPage && <DynamicIsland {...sharedIslandProps} />}
 
       {/* CLEAN ENGLISH DOWNLOAD & FEATURES SECTION BELOW THE NOTCH */}
       {showDownloadPage && (
@@ -2892,4 +3156,6 @@ export default function App() {
       />
     </div>
   );
+
+
 }
