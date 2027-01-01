@@ -535,7 +535,7 @@ test('splitClock12Parts, formatMusicHeaderDate, and shouldShowPetInCompact work 
   assert.equal(shouldShowPetInCompact(false, 'sleep'), false);
 });
 
-test('DEFAULT_DOCK_PAGES has 5 pages and ALL_DOCK_PAGE_OPTIONS has the exact 8 pages', () => {
+test('DEFAULT_DOCK_PAGES has 5 pages and ALL_DOCK_PAGE_OPTIONS lists every page', () => {
   assert.deepEqual(
     ALL_DOCK_PAGE_OPTIONS.map((o) => [o.id, o.labelEn]),
     [
@@ -547,6 +547,7 @@ test('DEFAULT_DOCK_PAGES has 5 pages and ALL_DOCK_PAGE_OPTIONS has the exact 8 p
       ['prayer', 'Prayer'],
       ['resting', 'Today'],
       ['widgets', 'Widgets'],
+      ['clipboard', 'Clipboard'],
     ],
   );
   assert.deepEqual(DEFAULT_DOCK_PAGES, ['music', 'timer', 'water', 'shelf', 'todo']);
@@ -1381,7 +1382,6 @@ test('getNextPomodoroPhase, pomodoro-done OSD sizing, resolveSafePublicOrigin, a
   assert.match(decodedPs1, /Open Full NUSA Studio/);
   assert.match(decodedPs1, /https:\/\/ais-pre-demo\.run\.app\/\?notch=1/);
 });
-
 
 
 
