@@ -23,6 +23,12 @@ import {
   Zap,
 } from 'lucide-react';
 
+// The showcase notch must never show a frozen date: it is the first thing a visitor sees.
+const DEMO_DATE_LABEL = new Date()
+  .toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })
+  .replace(',', '');
+const DEMO_CLOCK = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
+
 export type ShowcaseStateId =
   | 'resting'
   | 'closed'
@@ -408,9 +414,7 @@ export const NotchShowcasePreview: React.FC<NotchShowcasePreviewProps> = ({
               {activeState === 'closed' && (
                 <div className="flex h-[42px] items-center justify-between px-4">
                   <GreenBatteryRing size={15} />
-                  <span className="text-[14px] font-bold tracking-tight text-white tabular-nums">
-                    15:49
-                  </span>
+                  <span className="text-[14px] font-bold tracking-tight text-white tabular-nums">{DEMO_CLOCK}</span>
                   <SoundWaveBars compact />
                 </div>
               )}
@@ -422,8 +426,8 @@ export const NotchShowcasePreview: React.FC<NotchShowcasePreviewProps> = ({
                     <div className="w-12" />
                     <div className="flex items-center gap-1.5 text-white/85">
                       <GreenBatteryRing size={13} />
-                      <span>Sun 22 Nov 2026</span>
-                      <span className="font-bold text-white tabular-nums">15:49</span>
+                      <span>{DEMO_DATE_LABEL}</span>
+                      <span className="font-bold text-white tabular-nums">{DEMO_CLOCK}</span>
                     </div>
                     <SoundWaveBars compact />
                   </div>
@@ -559,8 +563,8 @@ export const NotchShowcasePreview: React.FC<NotchShowcasePreviewProps> = ({
                     <span className="text-[13px] font-bold text-white">Pomodoro</span>
                     <div className="flex items-center gap-1.5 text-white/85">
                       <GreenBatteryRing size={13} />
-                      <span>Sun 22 Nov 2026</span>
-                      <span className="font-bold text-white tabular-nums">15:50</span>
+                      <span>{DEMO_DATE_LABEL}</span>
+                      <span className="font-bold text-white tabular-nums">{DEMO_CLOCK}</span>
                     </div>
                     <SoundWaveBars compact />
                   </div>
@@ -692,8 +696,8 @@ export const NotchShowcasePreview: React.FC<NotchShowcasePreviewProps> = ({
                     </div>
                     <div className="flex items-center gap-1.5 text-white/85">
                       <GreenBatteryRing size={13} />
-                      <span>Sun 22 Nov 2026</span>
-                      <span className="font-bold text-white tabular-nums">15:50</span>
+                      <span>{DEMO_DATE_LABEL}</span>
+                      <span className="font-bold text-white tabular-nums">{DEMO_CLOCK}</span>
                     </div>
                     <SoundWaveBars compact />
                   </div>
@@ -842,8 +846,8 @@ export const NotchShowcasePreview: React.FC<NotchShowcasePreviewProps> = ({
                     </div>
                     <div className="flex items-center gap-1.5 text-white/85">
                       <GreenBatteryRing size={13} />
-                      <span>Sun 22 Nov 2026</span>
-                      <span className="font-bold text-white tabular-nums">15:50</span>
+                      <span>{DEMO_DATE_LABEL}</span>
+                      <span className="font-bold text-white tabular-nums">{DEMO_CLOCK}</span>
                     </div>
                     <SoundWaveBars compact />
                   </div>
@@ -982,8 +986,8 @@ export const NotchShowcasePreview: React.FC<NotchShowcasePreviewProps> = ({
                     </div>
                     <div className="flex items-center gap-1.5 text-white/85">
                       <GreenBatteryRing size={13} />
-                      <span>Sun 22 Nov 2026</span>
-                      <span className="font-bold text-white tabular-nums">15:50</span>
+                      <span>{DEMO_DATE_LABEL}</span>
+                      <span className="font-bold text-white tabular-nums">{DEMO_CLOCK}</span>
                     </div>
                     <SoundWaveBars compact />
                   </div>
@@ -1055,8 +1059,8 @@ export const NotchShowcasePreview: React.FC<NotchShowcasePreviewProps> = ({
                     <span className="text-[13px] font-bold text-white">Shelf</span>
                     <div className="flex items-center gap-1.5 text-white/85">
                       <GreenBatteryRing size={13} />
-                      <span>Sun 22 Nov 2026</span>
-                      <span className="font-bold text-white tabular-nums">15:50</span>
+                      <span>{DEMO_DATE_LABEL}</span>
+                      <span className="font-bold text-white tabular-nums">{DEMO_CLOCK}</span>
                     </div>
                     <div className="flex items-center gap-0.5 rounded-full bg-white/10 p-0.5">
                       <button
@@ -1140,8 +1144,8 @@ export const NotchShowcasePreview: React.FC<NotchShowcasePreviewProps> = ({
                     </div>
                     <div className="flex items-center gap-1.5 text-white/85">
                       <GreenBatteryRing size={13} />
-                      <span>Sun 22 Nov 2026</span>
-                      <span className="font-bold text-white tabular-nums">15:50</span>
+                      <span>{DEMO_DATE_LABEL}</span>
+                      <span className="font-bold text-white tabular-nums">{DEMO_CLOCK}</span>
                     </div>
                     <SoundWaveBars compact />
                   </div>
@@ -1234,7 +1238,7 @@ export const NotchShowcasePreview: React.FC<NotchShowcasePreviewProps> = ({
                     <span className="text-[13px] font-bold text-white">Widgets</span>
                     <div className="flex items-center gap-1.5 text-white/85">
                       <GreenBatteryRing size={13} />
-                      <span>Sun 22 Nov 2026</span>
+                      <span>{DEMO_DATE_LABEL}</span>
                       <span className="font-bold text-white tabular-nums">15:51</span>
                     </div>
                     <SoundWaveBars compact />
