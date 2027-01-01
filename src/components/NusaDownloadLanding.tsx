@@ -329,7 +329,7 @@ export const NusaDownloadLanding: React.FC<NusaDownloadLandingProps> = ({
           <span aria-hidden="true">·</span>
           <span className="tabular-nums">Version 1.3.1</span>
           <span aria-hidden="true">·</span>
-          <span className="tabular-nums">~560 KB ZIP</span>
+          <span className="tabular-nums">~22 MB ZIP</span>
           <span aria-hidden="true">·</span>
           <span>Free</span>
           <span aria-hidden="true">·</span>
@@ -591,7 +591,7 @@ export const NusaDownloadLanding: React.FC<NusaDownloadLandingProps> = ({
             </div>
             <div>
               <div className="bg-gradient-to-r from-[#7DD3FC] to-[#818CF8] bg-clip-text text-[clamp(1.5rem,3vw,2.2rem)] font-extrabold tracking-tight text-transparent tabular-nums">
-                ~560 KB
+                ~22 MB
               </div>
               <div className="mt-1 text-xs text-slate-400">Full ZIP bundle</div>
             </div>
