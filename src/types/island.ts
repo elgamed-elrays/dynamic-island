@@ -19,7 +19,9 @@ export type IslandMode =
   | 'call'
   | 'osd'
   | 'search'
-  | 'ask';
+  | 'ask'
+  | 'performance'
+  | 'downloads';
 
 export type PetMood = 'awake' | 'sleep' | 'looking' | 'waking' | 'hearts' | 'happy' | 'wink';
 
@@ -117,6 +119,10 @@ export interface TodoItem {
   id: string;
   title: string;
   done: boolean;
+  /** Epoch ms when the notch should tap him, or null for a plain task. */
+  dueAt?: number | null;
+  /** Set once the reminder fired, so it never fires twice. */
+  remindedAt?: number | null;
 }
 
 export type AncMode = 'anc' | 'transparency' | 'off';
