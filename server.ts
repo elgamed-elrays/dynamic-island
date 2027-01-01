@@ -1,7 +1,6 @@
 import express from 'express';
 import http from 'http';
 import { Readable } from 'stream';
-import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
@@ -100,7 +99,8 @@ async function queryAladhan(url: string): Promise<Record<string, string> | null>
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  const PORT = 3000;
+  // PORT is injectable so the desktop package can run the real server on a free port.
+  const PORT = Number(process.env.PORT || 3000);
 
   app.use(express.json({ limit: '12mb' }));
 
@@ -1159,6 +1159,24 @@ async function startServer() {
       execSync('npm run build', { cwd: __dirname, stdio: 'pipe', timeout: 60000 });
     }
 
+    // Bundle the real NUSA server so the desktop app answers every /api/* call
+    // exactly like the site does instead of failing with 404.
+    const serverBundlePath = path.join(__dirname, 'server.mjs');
+    const serverSrcPath = path.join(__dirname, 'server.ts');
+    const needsServerBundle =
+      !fs.existsSync(serverBundlePath) ||
+      (fs.existsSync(serverSrcPath) &&
+        fs.statSync(serverSrcPath).mtimeMs > fs.statSync(serverBundlePath).mtimeMs);
+    if (needsServerBundle) {
+      // esbuild is a devDependency: on a production deploy without dev deps this fails.
+      // Degrade to the in-process fallback server instead of failing the whole download.
+      try {
+        execSync('npm run build:server', { cwd: __dirname, stdio: 'pipe', timeout: 180000 });
+      } catch (err) {
+        console.error('server.mjs bundle failed; shipping without it:', err);
+      }
+    }
+
     const bundle: Array<{ name: string; data: Buffer | string }> = [
       { name: '1-INSTALL-AND-RUN-NUSA.bat', data: generateElectronInstallBat() },
       { name: '2-BUILD-STANDALONE-EXE.bat', data: generateBuildExeBat() },
@@ -1168,19 +1186,27 @@ async function startServer() {
       { name: 'preload.cjs', data: generateElectronPreloadCjs() },
     ];
 
-    if (fs.existsSync(distIndex)) {
-      bundle.push({ name: 'app/index.html', data: fs.readFileSync(distIndex) });
+    if (fs.existsSync(serverBundlePath)) {
+      bundle.push({ name: 'server.mjs', data: fs.readFileSync(serverBundlePath) });
     }
 
-    if (fs.existsSync(distAssetsDir)) {
-      for (const fileName of fs.readdirSync(distAssetsDir)) {
+    // Ship the entire production build, root files included: sw.js, registerSW.js,
+    // manifest.webmanifest, workbox-*.js and every icon the built index.html references.
+    const walkDist = (dir: string, prefix: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         // Never ship user reference screenshots in the user's app bundle
-        if (fileName === 'aistudio') continue;
-        const full = path.join(distAssetsDir, fileName);
-        if (fs.statSync(full).isFile() && /\.(js|css|woff2|svg|png)$/i.test(fileName)) {
-          bundle.push({ name: `app/assets/${fileName}`, data: fs.readFileSync(full) });
+        if (entry.name === 'aistudio') continue;
+        const full = path.join(dir, entry.name);
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          walkDist(full, rel);
+        } else if (entry.isFile()) {
+          bundle.push({ name: `app/${rel}`, data: fs.readFileSync(full) });
         }
       }
+    };
+    if (fs.existsSync(distDir)) {
+      walkDist(distDir, '');
     }
 
     const iconFiles = [
@@ -1194,7 +1220,8 @@ async function startServer() {
       const fromDist = path.join(distDir, iconName);
       const fromPublic = path.join(__dirname, 'public', iconName);
       const chosen = fs.existsSync(fromDist) ? fromDist : fs.existsSync(fromPublic) ? fromPublic : null;
-      if (chosen) {
+      // Never add an entry the dist walk already shipped: duplicate zip entries break extractors.
+      if (chosen && !bundle.some((entry) => entry.name === `app/${iconName}`)) {
         bundle.push({ name: `app/${iconName}`, data: fs.readFileSync(chosen) });
       }
     }
@@ -1325,14 +1352,16 @@ export class ErrorOverlay extends HTMLElement {}
       });
     }
 
-    const vitePromise = createViteServer({
+    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
       server: {
         middlewareMode: true,
         hmr: !hmrDisabled,
         ws: hmrDisabled ? false : { server: httpServer },
       },
       appType: 'spa',
-    });
+      }),
+    );
 
     vitePromise.catch((err) => {
       console.error('Failed to initialize Vite middleware:', err);
@@ -1347,7 +1376,10 @@ export class ErrorOverlay extends HTMLElement {}
       }
     });
   } else {
-    const distDir = path.join(__dirname, 'dist');
+    // The desktop package ships the build in app/ instead of dist/.
+    const distDir = fs.existsSync(path.join(__dirname, 'dist'))
+      ? path.join(__dirname, 'dist')
+      : path.join(__dirname, 'app');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
