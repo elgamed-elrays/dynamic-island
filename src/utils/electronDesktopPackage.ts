@@ -18,6 +18,13 @@ export function generateElectronPackageJson(): string {
       start: 'electron .',
       'build:exe': 'electron-builder --win portable --x64',
     },
+    dependencies: {
+      '@google/genai': '^3.3.0',
+      dotenv: '^17.2.3',
+      express: '^4.21.2',
+      'msedge-tts': '^2.1.1',
+      qrcode: '^1.5.4',
+    },
     devDependencies: {
       electron: '^33.3.1',
     },
@@ -173,7 +180,56 @@ function resolveMethodId(methodName) {
   return 5;
 }
 
+// Runs the shipped NUSA server (server.mjs) on a free local port so prayer times,
+// weather, exchange rates, the AI assistant, the Adhan audio and file transfer all work.
+function startShippedServer(serverPath) {
+  return new Promise((resolve, reject) => {
+    const port = 4100 + Math.floor(Math.random() * 800);
+    const child = spawn(process.execPath, [serverPath], {
+      cwd: __dirname,
+      env: Object.assign({}, process.env, {
+        ELECTRON_RUN_AS_NODE: '1',
+        NODE_ENV: 'production',
+        PORT: String(port),
+      }),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let settled = false;
+    const fail = (message) => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill();
+      } catch (_) {}
+      reject(new Error(message));
+    };
+    child.stdout.on('data', (d) => console.log('[nusa-server]', String(d).trim()));
+    child.stderr.on('data', (d) => console.error('[nusa-server]', String(d).trim()));
+    child.on('exit', (code) => fail('NUSA server exited with code ' + code));
+    const started = Date.now();
+    const probe = () => {
+      if (settled) return;
+      if (Date.now() - started > 25000) return fail('NUSA server did not become ready');
+      const req = http.get('http://127.0.0.1:' + port + '/api/health', (resp) => {
+        resp.resume();
+        if (resp.statusCode === 200) {
+          settled = true;
+          resolve({ server: { close: () => { try { child.kill(); } catch (_) {} } }, port });
+        } else {
+          setTimeout(probe, 300);
+        }
+      });
+      req.on('error', () => setTimeout(probe, 300));
+    };
+    probe();
+  });
+}
+
 function startLocalAppServer() {
+  const shippedServer = path.join(__dirname, 'server.mjs');
+  if (fs.existsSync(shippedServer)) {
+    return startShippedServer(shippedServer);
+  }
   return new Promise((resolve, reject) => {
     const server = http.createServer(async (req, res) => {
       try {
